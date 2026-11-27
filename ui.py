@@ -85,11 +85,31 @@ ANIM_MS = 40
 
 TRACK_MS = 220
 POLL_MS = 1200
-BAR_WIDTH = 900
-BAR_HEIGHT = 64
+BAR_WIDTH = 276
+BAR_HEIGHT = 460
 PILL_WIDTH = 176
 PILL_HEIGHT = 40
 SCREEN_MARGIN = 24
+
+# Sidebar dock offsets: 10px inset from the PhotoCraft right edge, 32px up
+# from its bottom. The panel is 276x460, so this lands it below the Layers
+# list without covering the central canvas.
+DOCK_RIGHT_INSET = 10
+DOCK_BOTTOM_INSET = 32
+
+
+def sidebar_dock_position(rect: Any, width: int = BAR_WIDTH, height: int = BAR_HEIGHT) -> tuple[int, int]:
+    """Headless geometry for the lower-right sidebar slot.
+
+    ``rect`` needs ``right``, ``bottom``, ``left`` and ``top`` attributes
+    (:class:`winwindow.Rect` supplies them). The result is clamped inside the
+    window so it stays visible on smaller screens.
+    """
+    x = rect.right - (width + DOCK_RIGHT_INSET)
+    y = rect.bottom - (height + DOCK_BOTTOM_INSET)
+    x = max(rect.left, min(x, rect.right - width))
+    y = max(rect.top, min(y, rect.bottom - height))
+    return x, y
 
 
 def _hex_to_rgb(color: str) -> tuple[int, int, int]:
@@ -218,6 +238,15 @@ class PatchBridgeToolbar(ctk.CTk):
         self._schedule("position", 120, self._position)
 
     # ------------------------------------------------------------------ build
+    def _card(self, parent: Any) -> Any:
+        """A padded surface card with a subtle border."""
+        card = ctk.CTkFrame(
+            parent, fg_color=SURFACE, corner_radius=10, border_width=1,
+            border_color=BORDER,
+        )
+        card.pack(fill="x", padx=12, pady=(0, 8))
+        return card
+
     def _build_bar(self) -> None:
         self.bar = ctk.CTkFrame(
             self, fg_color=BG, corner_radius=14, border_width=1, border_color=BORDER
@@ -225,127 +254,128 @@ class PatchBridgeToolbar(ctk.CTk):
         self._neon.attach(self.bar)
         self.bar.pack(fill="both", expand=True, padx=1, pady=1)
 
-        # Row 1: grip, selection badge, primary actions, status.
-        top = ctk.CTkFrame(self.bar, fg_color="transparent")
-        top.pack(fill="x", padx=12, pady=(8, 2))
-
+        # ------------------------------------------------------------ header
+        header = ctk.CTkFrame(self.bar, fg_color="transparent")
+        header.pack(fill="x", padx=12, pady=(10, 8))
         grip = ctk.CTkLabel(
-            top, text="⋮⋮", text_color=MUTED, font=ctk.CTkFont(size=15),
+            header, text="⋮⋮", text_color=MUTED, font=ctk.CTkFont(size=15),
             cursor="fleur", width=24,
         )
-        grip.pack(side="left", padx=(0, 6))
+        grip.pack(side="left")
         self._bind_drag(grip)
-
-        self.sel_badge = ctk.CTkLabel(
-            top, text="Sel: —", text_color=ACCENT,
-            font=ctk.CTkFont(size=11, weight="bold"), width=92, anchor="w",
-        )
-        self.sel_badge.pack(side="left", padx=(0, 8))
-
-        self.extract_btn = ctk.CTkButton(
-            top, text="Extract", width=76, height=28, corner_radius=8,
-            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="#04121A",
-            font=ctk.CTkFont(size=11, weight="bold"), command=self._extract,
-        )
-        self.extract_btn.pack(side="left", padx=(0, 6))
-
-        self.auto_var = ctk.BooleanVar(value=bool(self.cfg.auto_copy_on_select))
-        ctk.CTkSwitch(
-            top, text="Auto", variable=self.auto_var, command=self._toggles_changed,
-            onvalue=True, offvalue=False, text_color=MUTED,
-            fg_color=SURFACE_HI, progress_color=ACCENT,
-            font=ctk.CTkFont(size=10), switch_width=30, switch_height=16,
-        ).pack(side="left", padx=(0, 8))
-
-        self.format_var = ctk.StringVar(value=self.cfg.export_format)
-        self.format_menu = ctk.CTkSegmentedButton(
-            top, values=list(FORMATS), variable=self.format_var, height=24,
-            fg_color=SURFACE, selected_color=VIOLET, selected_hover_color=NEON_MAGENTA,
-            unselected_color=SURFACE_HI, text_color=MUTED,
-            font=ctk.CTkFont(size=9), command=self._format_changed,
-        )
-        self.format_menu.pack(side="left", padx=(0, 8))
-
-        self.folder_btn = ctk.CTkButton(
-            top, text="📁", width=30, height=28, corner_radius=8,
-            fg_color=SURFACE_HI, hover_color=BORDER, text_color=TEXT,
-            font=ctk.CTkFont(size=13), command=self._choose_folder,
-        )
-        self.folder_btn.pack(side="left", padx=(0, 8))
-        self.folder_btn.bind("<Button-3>", self._open_folder, add="+")
-
-        self.status = ctk.CTkLabel(
-            top, text="No selection", text_color=MUTED,
-            font=ctk.CTkFont(size=10), anchor="w",
-        )
-        self.status.pack(side="left", fill="x", expand=True, padx=(4, 8))
-
+        ctk.CTkLabel(
+            header, text="✂ PATCH BRIDGE", text_color=ACCENT,
+            font=ctk.CTkFont(size=12, weight="bold"), anchor="w",
+        ).pack(side="left", padx=(4, 0))
         self.snap_btn = ctk.CTkButton(
-            top, text="⌖", width=26, height=26, corner_radius=8,
+            header, text="⌖", width=26, height=24, corner_radius=7,
             fg_color="transparent", hover_color=SURFACE_HI, text_color=MUTED,
-            font=ctk.CTkFont(size=14), command=self._snap_back,
+            font=ctk.CTkFont(size=13), command=self._snap_back,
         )
-        self.snap_btn.pack(side="left", padx=(2, 4))
-
+        self.snap_btn.pack(side="right", padx=(2, 0))
         self.collapse_btn = ctk.CTkButton(
-            top, text="−", width=26, height=26, corner_radius=8,
+            header, text="–", width=26, height=24, corner_radius=7,
             fg_color="transparent", hover_color=SURFACE_HI, text_color=MUTED,
             font=ctk.CTkFont(size=14), command=self._collapse,
         )
         self.collapse_btn.pack(side="right")
-        self._bind_drag(top)
+        self._bind_drag(header)
 
-        # Row 2: preview, drop zone, paste, status extras.
-        bottom = ctk.CTkFrame(self.bar, fg_color="transparent")
-        bottom.pack(fill="x", padx=12, pady=(2, 8))
+        # ------------------------------------------- card 1: selection/capture
+        capture = self._card(self.bar)
+        self.sel_badge = ctk.CTkLabel(
+            capture, text="No selection", text_color=MUTED,
+            font=ctk.CTkFont(size=11), anchor="w", wraplength=236,
+        )
+        self.sel_badge.pack(fill="x", padx=10, pady=(9, 7))
+        self.extract_btn = ctk.CTkButton(
+            capture, text="Extract Selection", height=32, corner_radius=8,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="#04121A",
+            font=ctk.CTkFont(size=11, weight="bold"), command=self._extract,
+        )
+        self.extract_btn.pack(fill="x", padx=10, pady=(0, 8))
 
+        controls = ctk.CTkFrame(capture, fg_color="transparent")
+        controls.pack(fill="x", padx=10, pady=(0, 9))
+        self.auto_var = ctk.BooleanVar(value=bool(self.cfg.auto_copy_on_select))
+        ctk.CTkSwitch(
+            controls, text="Auto", variable=self.auto_var, command=self._toggles_changed,
+            onvalue=True, offvalue=False, text_color=MUTED,
+            fg_color=SURFACE_HI, progress_color=ACCENT,
+            font=ctk.CTkFont(size=10), switch_width=30, switch_height=16,
+        ).pack(side="left", padx=(0, 6))
+        self.format_var = ctk.StringVar(value=self.cfg.export_format)
+        self.format_menu = ctk.CTkSegmentedButton(
+            controls, values=list(FORMATS), variable=self.format_var, height=24,
+            width=132, fg_color=BG, selected_color=VIOLET,
+            selected_hover_color=NEON_MAGENTA, unselected_color=SURFACE_HI,
+            text_color=MUTED, font=ctk.CTkFont(size=9), command=self._format_changed,
+        )
+        self.format_menu.pack(side="left")
+        self.folder_btn = ctk.CTkButton(
+            controls, text="📁", width=28, height=24, corner_radius=7,
+            fg_color=SURFACE_HI, hover_color=BORDER, text_color=TEXT,
+            font=ctk.CTkFont(size=12), command=self._choose_folder,
+        )
+        self.folder_btn.pack(side="right")
+        self.folder_btn.bind("<Button-3>", self._open_folder, add="+")
+
+        # ------------------------------------------- card 2: locked preview
+        preview_card = self._card(self.bar)
         self.preview = ctk.CTkLabel(
-            bottom, text="▧", width=44, height=30, corner_radius=6,
-            fg_color=SURFACE, text_color=MUTED, font=ctk.CTkFont(size=16),
+            preview_card, text="No patch locked", corner_radius=8,
+            fg_color=BG, text_color=MUTED, font=ctk.CTkFont(size=11),
         )
-        self.preview.pack(side="left", padx=(0, 8))
+        self.preview.pack(fill="both", padx=10, pady=(9, 4), ipady=28)
+        self.coords_label = ctk.CTkLabel(
+            preview_card, text="X, Y · W×H", text_color=MUTED,
+            font=ctk.CTkFont(size=10), anchor="w",
+        )
+        self.coords_label.pack(fill="x", padx=10, pady=(0, 9))
 
+        # ------------------------------------------- card 3: drop / paste
+        replace_card = self._card(self.bar)
         self.drop_zone = ctk.CTkFrame(
-            bottom, fg_color=SURFACE, corner_radius=8, border_width=1,
-            border_color=ACCENT, height=30,
+            replace_card, fg_color=BG, corner_radius=8, border_width=2,
+            border_color=ACCENT, height=105,
         )
-        self.drop_zone.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.drop_zone.pack(fill="x", padx=10, pady=(9, 8))
         self.drop_label = ctk.CTkLabel(
-            self.drop_zone, text="Drop / Paste Patch (Ctrl+V)",
-            text_color=TEXT, font=ctk.CTkFont(size=10),
+            self.drop_zone,
+            text="Drop Replacement Image Here\nor Ctrl+V / Click to Browse",
+            text_color=TEXT, font=ctk.CTkFont(size=10), justify="center",
         )
-        self.drop_label.pack(expand=True)
+        self.drop_label.place(relx=0.5, rely=0.5, anchor="center")
         for widget in (self.drop_zone, self.drop_label):
             widget.bind("<Button-1>", lambda _e: self._browse(), add="+")
             widget.bind("<Button-3>", self._show_context_menu, add="+")
 
         self.paste_btn = ctk.CTkButton(
-            bottom, text="Paste", width=64, height=28, corner_radius=8,
+            replace_card, text="Paste Image", height=30, corner_radius=8,
             fg_color=VIOLET, hover_color=NEON_MAGENTA, text_color="#ffffff",
-            font=ctk.CTkFont(size=10, weight="bold"), command=self._paste_image,
+            font=ctk.CTkFont(size=11, weight="bold"), command=self._paste_image,
         )
-        self.paste_btn.pack(side="left", padx=(0, 6))
+        self.paste_btn.pack(fill="x", padx=10, pady=(0, 8))
 
-        self.undo_btn = ctk.CTkButton(
-            bottom, text="Undo", width=52, height=28, corner_radius=8,
-            fg_color=SURFACE_HI, hover_color=BORDER, text_color=TEXT,
-            font=ctk.CTkFont(size=10), command=self._undo,
-        )
-        self.undo_btn.pack(side="left", padx=(0, 6))
+        actions = ctk.CTkFrame(replace_card, fg_color="transparent")
+        actions.pack(fill="x", padx=10, pady=(0, 9))
+        for text, command in (
+            ("Undo", self._undo),
+            ("Re-place", self._replace_again),
+            ("Clear", self._clear_slot),
+        ):
+            ctk.CTkButton(
+                actions, text=text, height=26, corner_radius=7,
+                fg_color=SURFACE_HI, hover_color=BORDER, text_color=TEXT,
+                font=ctk.CTkFont(size=10), command=command,
+            ).pack(side="left", fill="x", expand=True, padx=(0, 4))
 
-        self.replace_btn = ctk.CTkButton(
-            bottom, text="Re-place", width=70, height=28, corner_radius=8,
-            fg_color=SURFACE_HI, hover_color=BORDER, text_color=TEXT,
-            font=ctk.CTkFont(size=10), command=self._replace_again,
+        # ------------------------------------------------------------ footer
+        self.status = ctk.CTkLabel(
+            self.bar, text="No selection", text_color=MUTED,
+            font=ctk.CTkFont(size=10), anchor="w", wraplength=248, justify="left",
         )
-        self.replace_btn.pack(side="left", padx=(0, 6))
-
-        self.clear_btn = ctk.CTkButton(
-            bottom, text="Clear", width=54, height=28, corner_radius=8,
-            fg_color="transparent", hover_color=SURFACE_HI, text_color=MUTED,
-            font=ctk.CTkFont(size=10), command=self._clear_slot,
-        )
-        self.clear_btn.pack(side="left")
+        self.status.pack(fill="x", padx=12, pady=(0, 10))
 
         # Hidden compatibility vars: existing helpers reference them.
         self.layer_var = ctk.BooleanVar(value=bool(self.cfg.create_extracted_layer))
@@ -521,7 +551,12 @@ class PatchBridgeToolbar(ctk.CTk):
             )
         width = BAR_WIDTH if self.mode == winwindow.BAR else PILL_WIDTH
         height = BAR_HEIGHT if self.mode == winwindow.BAR else PILL_HEIGHT
-        x, y = winwindow.anchor_for(self.mode, rect, width, height)
+        if self.mode == winwindow.BAR:
+            # Dock into the empty lower-right sidebar, not the bottom-center
+            # of the canvas. Pill keeps its corner anchor.
+            x, y = sidebar_dock_position(rect, width, height)
+        else:
+            x, y = winwindow.anchor_for(self.mode, rect, width, height)
         self.geometry(f"{width}x{height}+{x}+{y}")
         self._schedule("position", 120, self._position)
 
@@ -548,7 +583,7 @@ class PatchBridgeToolbar(ctk.CTk):
             return
         selection = self.manager.track_selection()
         if selection is not None:
-            self.sel_badge.configure(text=f"Sel: {selection.label}")
+            self.sel_badge.configure(text=f"Selection: {selection.width} × {selection.height} px")
             self._set_status(f"Selection [{selection.bounds}]", ACCENT)
             if self.cfg.auto_copy_on_select:
                 self._extract()
@@ -596,7 +631,7 @@ class PatchBridgeToolbar(ctk.CTk):
 
     def _show_preview(self, image: Image.Image) -> None:
         thumb = image.copy()
-        thumb.thumbnail((44, 30), Image.Resampling.LANCZOS)
+        thumb.thumbnail((236, 100), Image.Resampling.LANCZOS)
         self._preview = ImageTk.PhotoImage(thumb)
         self.preview.configure(image=self._preview, text="")
 
@@ -604,8 +639,12 @@ class PatchBridgeToolbar(ctk.CTk):
     def _extract(self) -> None:
         try:
             result = self.manager.extract_selection()
-            self._show_preview(result.slot.image)
-            self.sel_badge.configure(text=f"Sel: {result.slot.selection.label}")
+            slot = result.slot
+            self._show_preview(slot.image)
+            self.sel_badge.configure(
+                text=f"Selection: {slot.selection.width} × {slot.selection.height} px"
+            )
+            self.coords_label.configure(text=f"{slot.selection.x}, {slot.selection.y} · {slot.selection.label}")
             self._set_status(result.summary, OK if result.clipboard else WARN)
         except (PatchError, PhotocraftError) as exc:
             self._set_status(f"Extract failed: {exc}", BAD)
@@ -738,9 +777,10 @@ class PatchBridgeToolbar(ctk.CTk):
 
     def _clear_slot(self) -> None:
         self.manager.clear_slot()
-        self.preview.configure(image="", text="▧")
+        self.preview.configure(image="", text="No patch locked")
         self._preview = None
-        self.sel_badge.configure(text="Sel: —")
+        self.sel_badge.configure(text="No selection")
+        self.coords_label.configure(text="X, Y · W×H")
         self._set_status("Slot cleared", MUTED)
 
 
