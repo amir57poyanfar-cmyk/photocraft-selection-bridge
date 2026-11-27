@@ -17,6 +17,7 @@ import logging
 import queue
 import sys
 import threading
+import time
 import traceback
 import tkinter as tk
 from pathlib import Path
@@ -34,18 +35,23 @@ from photocraft_client import PhotocraftError
 
 log = logging.getLogger(__name__)
 BRIDGE_LOG = Path(__file__).resolve().parent / "bridge.log"
+LOG_MAX_BYTES = 2 * 1024 * 1024  # rotate at 2 MB; a broken WndProc filled 235 MB
 
 
 def setup_bridge_logging() -> None:
     """Write every startup/import/Tk failure to bridge.log.
 
     Under ``pythonw.exe`` there is no console and no stderr, so without this a
-    failed toolbar is completely invisible. Called at the very top of main()
-    and again around window construction.
+    failed toolbar is completely invisible. Rotating handler keeps a runaway
+    callback from filling the disk. Called at the very top of main().
     """
     try:
+        from logging.handlers import RotatingFileHandler
+
         BRIDGE_LOG.parent.mkdir(parents=True, exist_ok=True)
-        handler = logging.FileHandler(str(BRIDGE_LOG), encoding="utf-8")
+        handler = RotatingFileHandler(
+            str(BRIDGE_LOG), maxBytes=LOG_MAX_BYTES, backupCount=2, encoding="utf-8"
+        )
         handler.setFormatter(logging.Formatter(
             "%(asctime)s %(levelname)-7s %(name)s %(message)s", "%Y-%m-%d %H:%M:%S"
         ))
@@ -179,11 +185,14 @@ class PatchBridgeToolbar(ctk.CTk):
         self._jobs: dict[str, str] = {}
         self._events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._preview: ImageTk.PhotoImage | None = None
+        self._started_at = time.monotonic()  # watchdog grace period
         self._neon = NeonBorder(self)
 
         self.title("PhotoCraft Selection & Patch Bridge")
         self.overrideredirect(True)
-        self.attributes("-topmost", bool(self.cfg.always_on_top))
+        # Always visible and on top from the first frame, even before the
+        # PhotoCraft window rect is detected. _position() refines placement.
+        self.attributes("-topmost", True)
         self.configure(fg_color=BG)
         self.resizable(False, False)
 
@@ -191,6 +200,9 @@ class PatchBridgeToolbar(ctk.CTk):
         self._build_pill()
         self._install_drop_target()
         self._apply_mode(winwindow.PILL, animate=False)
+        self.deiconify()
+        self.lift()
+        self.attributes("-topmost", True)
         self.protocol("WM_DELETE_WINDOW", self.stop)
         self.bind("<Destroy>", lambda _e: self.stop(), add="+")
         self.bind("<Control-KeyPress>", self._on_ctrl_key, add="+")
@@ -399,50 +411,47 @@ class PatchBridgeToolbar(ctk.CTk):
         drop_zone.accept_files(hwnd)
         # WM_DROPFILES is not a Tk virtual event. Hook the window procedure and
         # marshal the HDROP handle onto the Tk thread via self._events.
+        # Drag & drop is a convenience: if hooking fails for any reason the
+        # toolbar must still open normally.
         try:
-            from ctypes import wintypes
-
-            user32 = ctypes.windll.user32
-            # CRITICAL: SetWindowLongPtrW's default restype is c_long (32-bit).
-            # On 64-bit Windows it silently truncates the returned WndProc
-            # pointer; forwarding the first message then crashes the process.
-            user32.SetWindowLongPtrW.restype = ctypes.c_void_p
-            user32.SetWindowLongPtrW.argtypes = [
-                ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p
-            ]
-            user32.CallWindowProcW.restype = ctypes.c_longlong
-            user32.CallWindowProcW.argtypes = [
-                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint,
-                wintypes.WPARAM, wintypes.LPARAM,
-            ]
-            self._wndproc_type = ctypes.WINFUNCTYPE(
-                ctypes.c_longlong, wintypes.HWND, ctypes.c_uint,
-                wintypes.WPARAM, wintypes.LPARAM,
-            )
+            user32 = drop_zone.configure_wndproc_signatures()
+            self._wndproc_type = drop_zone.wndproc_type()
             # Keep a strong reference: ctypes does not retain the callback and
             # a garbage-collected WndProc means an instant access violation.
             self._wndproc_callback = self._wndproc_type(self._on_wndproc)
             previous = user32.SetWindowLongPtrW(
-                ctypes.c_void_p(hwnd), -4, ctypes.cast(self._wndproc_callback, ctypes.c_void_p)
+                ctypes.c_void_p(hwnd), drop_zone.GWL_WNDPROC,
+                ctypes.cast(self._wndproc_callback, ctypes.c_void_p),
             )
             self._old_wndproc = int(previous or 0)
             self._hook_hwnd = hwnd
             log.info("WM_DROPFILES hook installed on hwnd=%s", hwnd)
         except Exception as exc:  # pragma: no cover - non-Windows / older Tk
-            log.warning("Could not hook WM_DROPFILES: %s", exc, exc_info=True)
+            self._old_wndproc = 0
+            self._hook_hwnd = 0
+            log.warning("Could not hook WM_DROPFILES; continuing without it: %s", exc, exc_info=True)
 
     def _on_wndproc(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
-        if msg == drop_zone.WM_DROPFILES:
-            self._events.put(("dropfiles", int(lparam)))
-            return 0
-        if self._old_wndproc:
-            return int(
-                ctypes.windll.user32.CallWindowProcW(
-                    ctypes.c_void_p(self._old_wndproc), ctypes.c_void_p(hwnd),
-                    msg, ctypes.c_void_p(wparam), ctypes.c_void_p(lparam),
-                )
+        """Forward every message to Tk's original WNDPROC, without ever raising.
+
+        An exception escaping a ctypes callback is swallowed by Python and
+        printed to stderr on *every* message, which both breaks painting and
+        floods bridge.log. Keep this method total.
+        """
+        try:
+            if msg == drop_zone.WM_DROPFILES:
+                self._events.put(("dropfiles", int(lparam)))
+                return 0
+            return drop_zone.call_original_wndproc(
+                self._old_wndproc, int(hwnd), int(msg), int(wparam), int(lparam)
             )
-        return 0
+        except Exception as exc:
+            # Log once, then disable forwarding: better a harmless missing
+            # message than a crashing/flooding toolbar.
+            if not getattr(self, "_wndproc_failed", False):
+                self._wndproc_failed = True
+                log.error("WndProc forwarding failed; disabling hook: %s", exc, exc_info=True)
+            return 0
 
     def _drain_events(self) -> None:
         while True:
@@ -513,8 +522,43 @@ class PatchBridgeToolbar(ctk.CTk):
                 self._extract()
         self._schedule("track", TRACK_MS, self._track)
 
+    def _photo_alive(self) -> bool:
+        """True if PhotoCraft is still running, by PID or by process name.
+
+        OpenProcess can fail (permissions, PID reuse, wrapper exit), so a
+        failed PID check never counts as proof that PhotoCraft is gone.
+        """
+        names = ("photocraft.exe", "photocraft_core.exe")
+        if self.core_pid:
+            try:
+                if winwindow.pid_is_alive(self.core_pid):
+                    return True
+            except Exception as exc:  # pragma: no cover - defensive
+                log.debug("core pid %s liveness check failed: %s", self.core_pid, exc)
+        try:
+            return winwindow.find_pid_by_name(names) is not None
+        except Exception as exc:  # pragma: no cover - defensive
+            log.debug("process-name lookup failed: %s", exc)
+            return True  # unknown state: never kill the toolbar
+
+    def _check_watchdog(self) -> bool:
+        """Return False once the toolbar should exit, logging the reason."""
+        if not self.core_pid:
+            return True  # no watchdog requested
+        if time.monotonic() - self._started_at < 5.0:
+            return True  # startup grace period
+        if self._photo_alive():
+            return True
+        log.info(
+            "Watchdog: PhotoCraft (pid=%s) is gone; closing toolbar", self.core_pid
+        )
+        return False
+
     def _poll(self) -> None:
         if self._destroyed:
+            return
+        if not self._check_watchdog():
+            self.stop()
             return
         pid = self.core_pid or winwindow.find_pid_by_name(
             ("photocraft.exe", "photocraft_core.exe")

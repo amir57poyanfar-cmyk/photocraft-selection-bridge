@@ -1,8 +1,13 @@
 """Headless logic for native drag & drop and clipboard image ingestion.
 
 The Win32 message plumbing lives in ``ui.py``; this module holds the pure,
-testable parts: file filtering, ``WM_DROPFILES`` parsing, and the physical
-Ctrl+V keycode check that works on Persian and English keyboards alike.
+testable parts: file filtering, ``WM_DROPFILES`` parsing, the physical Ctrl+V
+keycode check, and the single source of truth for 64-bit Win32 signatures.
+
+Getting the ctypes signatures right matters: on 64-bit Windows the default
+``c_int``/``c_long`` conversions silently truncate HWND/WPARAM/LPARAM pointers,
+which turns a harmless window message into an access violation or a
+``ctypes.ArgumentError`` on every paint.
 """
 
 from __future__ import annotations
@@ -21,6 +26,8 @@ VK_V = 86  # physical V key, layout-independent (Persian keysym is "و")
 CF_HDROP = 15
 DROPFILESTRUCT_SIZE = 20
 MAX_DROPPED_FILES = 16
+
+GWL_WNDPROC = -4
 
 
 @dataclass(frozen=True)
@@ -77,8 +84,6 @@ def parse_dropfiles_lparam(
             query(ctypes.c_void_p(h_drop), index, buffer, int(length) + 1)
             paths.append(buffer.value)
     finally:
-        if shell32 is None:
-            shell32 = ctypes.windll.shell32
         shell32.DragFinish(h_drop)
     return paths
 
@@ -106,3 +111,61 @@ def reject_files(hwnd: int) -> bool:
         return bool(ctypes.windll.shell32.DragAcceptFiles(ctypes.c_void_p(hwnd), False))
     except Exception:  # pragma: no cover - non-Windows
         return False
+
+
+# ---------------------------------------------------------------------------
+# 64-bit-safe window procedure plumbing
+# ---------------------------------------------------------------------------
+def win32_types() -> tuple[Any, Any, Any, Any]:
+    """Return (HWND, UINT, WPARAM, LPARAM) from ctypes.wintypes."""
+    from ctypes import wintypes
+
+    return wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+
+
+def configure_wndproc_signatures(user32: Any = None) -> Any:
+    """Set explicit 64-bit signatures on the Win32 window-proc functions.
+
+    Call once before subclassing. ``CallWindowProcW`` takes *integers* for
+    wParam/lParam (WPARAM/LPARAM are pointer-sized integers), NOT ``c_void_p``
+    instances. Passing c_void_p there raises ``ctypes.ArgumentError`` on every
+    forwarded message. Idempotent and safe to call repeatedly.
+    """
+    if user32 is None:  # pragma: no cover - Windows only
+        user32 = ctypes.windll.user32
+    hwnd_t, uint_t, wparam_t, lparam_t = win32_types()
+
+    set_ptr = user32.SetWindowLongPtrW
+    set_ptr.restype = ctypes.c_void_p
+    set_ptr.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+
+    get_ptr = user32.GetWindowLongPtrW
+    get_ptr.restype = ctypes.c_void_p
+    get_ptr.argtypes = [ctypes.c_void_p, ctypes.c_int]
+
+    call = user32.CallWindowProcW
+    # LRESULT is signed pointer-sized: c_ssize_t on 64-bit, c_long on 32-bit.
+    call.restype = ctypes.c_ssize_t if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_long
+    call.argtypes = [ctypes.c_void_p, hwnd_t, uint_t, wparam_t, lparam_t]
+    return user32
+
+
+def wndproc_type() -> Any:
+    """The ctypes callback signature for a 64-bit-safe WNDPROC."""
+    hwnd_t, uint_t, wparam_t, lparam_t = win32_types()
+    result = ctypes.c_ssize_t if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_long
+    return ctypes.WINFUNCTYPE(result, hwnd_t, uint_t, wparam_t, lparam_t)
+
+
+def call_original_wndproc(
+    old_wndproc: int, hwnd: int, msg: int, wparam: int, lparam: int, user32: Any = None
+) -> int:
+    """Forward a message to the previous WNDPROC with correct integer types."""
+    if not old_wndproc:
+        return 0
+    if user32 is None:  # pragma: no cover - Windows only
+        user32 = ctypes.windll.user32
+    return int(user32.CallWindowProcW(
+        ctypes.c_void_p(old_wndproc), ctypes.c_void_p(hwnd),
+        int(msg), int(wparam), int(lparam),
+    ))
