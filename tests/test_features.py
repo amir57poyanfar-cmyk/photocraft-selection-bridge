@@ -107,8 +107,11 @@ class TestDragPositionLock(unittest.TestCase):
         bar = ui.PatchBridgeToolbar.__new__(ui.PatchBridgeToolbar)
         bar._drag = {"x": 100, "y": 100, "wx": 10, "wy": 20}
         bar._user_moved = False
+        bar.mode = "bar"
         bar.winfo_x = lambda: 10
         bar.winfo_y = lambda: 20
+        bar._host_rect = lambda: SimpleNamespace(left=0, top=0, right=1600, bottom=900)
+        bar._set_dock_highlight = lambda active: None
         geometry: list[str] = []
         bar.geometry = lambda value: geometry.append(value)
         event = SimpleNamespace(x_root=140, y_root=130)
@@ -141,6 +144,13 @@ class TestDragPositionLock(unittest.TestCase):
     def test_drag_end_clears_state(self):
         bar = ui.PatchBridgeToolbar.__new__(ui.PatchBridgeToolbar)
         bar._drag = {"x": 1}
+        bar.mode = "bar"
+        bar._user_moved = False
+        bar.winfo_x = lambda: 10
+        bar.winfo_y = lambda: 10
+        bar._host_rect = lambda: SimpleNamespace(left=0, top=0, right=1600, bottom=900)
+        bar._set_dock_highlight = lambda active: None
+        bar.geometry = lambda value: None
         bar._on_drag_end(SimpleNamespace())
         self.assertEqual(bar._drag, {})
 

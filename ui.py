@@ -91,28 +91,106 @@ POLL_MS = 1200
 
 # Expanded panel and collapsed native tab strip.
 BAR_WIDTH = 282
-BAR_HEIGHT = 456
+BAR_HEIGHT = 488
 TAB_WIDTH = 282
 TAB_HEIGHT = 28
 
-# Flush dock: 2px inset from the PhotoCraft right edge, 30px up from its
-# bottom. The panel is 282x456, so x = pc_right - 284, y = pc_bottom - 486.
-DOCK_RIGHT_INSET = 2
-DOCK_BOTTOM_INSET = 30
+# Exact PhotoCraft right-sidebar inner bounds, relative to the host rect.
+SIDEBAR_WIDTH = 278
+SIDEBAR_RIGHT_INSET = 4       # dock_right = pc_right - 4
+SIDEBAR_BOTTOM_INSET = 26     # dock_bottom = pc_bottom - 26 (status bar)
+SIDEBAR_TOP_OFFSET = 74       # full-tab dock starts under the top options bar
+DOCK_MAGNET_DISTANCE = 60     # px proximity that triggers magnetic docking
+
+DOCK_LOWER = "lower"          # default: below the Layers list
+DOCK_FULL = "full"            # full-height sidebar tab under the options bar
 
 
-def sidebar_dock_position(rect: Any, width: int = BAR_WIDTH, height: int = BAR_HEIGHT) -> tuple[int, int]:
-    """Headless geometry for the flush lower-right sidebar slot.
+def sidebar_bounds(rect: Any) -> tuple[int, int, int, int]:
+    """Return ``(dock_left, dock_right, dock_bottom, dock_top)`` for the sidebar.
 
-    ``rect`` needs ``right``, ``bottom``, ``left`` and ``top`` attributes
-    (:class:`winwindow.Rect` supplies them). The result is clamped inside the
-    window so it stays visible on smaller screens.
+    ``dock_right`` sits 4px inside PhotoCraft's right edge; ``dock_left`` is
+    exactly one sidebar column (278px) further in, so the panel never spills
+    onto the canvas. ``dock_bottom`` clears the bottom status bar.
     """
-    x = rect.right - (width + DOCK_RIGHT_INSET)
-    y = rect.bottom - (height + DOCK_BOTTOM_INSET)
+    dock_right = rect.right - SIDEBAR_RIGHT_INSET
+    dock_left = dock_right - SIDEBAR_WIDTH
+    dock_bottom = rect.bottom - SIDEBAR_BOTTOM_INSET
+    dock_top = rect.top + SIDEBAR_TOP_OFFSET
+    return dock_left, dock_right, dock_bottom, dock_top
+
+
+def dock_position(
+    rect: Any,
+    width: int = BAR_WIDTH,
+    height: int = BAR_HEIGHT,
+    mode: str = DOCK_LOWER,
+) -> tuple[int, int]:
+    """Exact dock origin for either lower-sidebar or full-sidebar-tab mode."""
+    dock_left, _dock_right, dock_bottom, dock_top = sidebar_bounds(rect)
+    x = dock_left
+    y = dock_bottom - height if mode == DOCK_LOWER else dock_top
+    # Clamp inside the host window so small screens never lose the panel.
     x = max(rect.left, min(x, rect.right - width))
     y = max(rect.top, min(y, rect.bottom - height))
     return x, y
+
+
+def sidebar_dock_position(rect: Any, width: int = BAR_WIDTH, height: int = BAR_HEIGHT) -> tuple[int, int]:
+    """Backwards-compatible lower-sidebar dock position."""
+    return dock_position(rect, width, height, DOCK_LOWER)
+
+
+def near_sidebar(
+    rect: Any,
+    x: int,
+    y: int,
+    width: int = BAR_WIDTH,
+    height: int = BAR_HEIGHT,
+    distance: int = DOCK_MAGNET_DISTANCE,
+) -> bool:
+    """True when a dragged panel at ``(x, y)`` is inside/near the sidebar.
+
+    Uses the *panel* rectangle against the sidebar column rectangle. The
+    sidebar's top is the full-tab dock top, so both dock modes are covered.
+    """
+    dock_left, dock_right, dock_bottom, dock_top = sidebar_bounds(rect)
+    return not (
+        x + width < dock_left - distance
+        or x > dock_right + distance
+        or y + height < dock_top - distance
+        or y > dock_bottom + distance
+    )
+
+
+def snap_dock_mode(
+    rect: Any, y: int, height: int = BAR_HEIGHT
+) -> str:
+    """Upper half of the sidebar selects full-tab dock; lower half, lower dock."""
+    _left, _right, dock_bottom, dock_top = sidebar_bounds(rect)
+    midpoint = (dock_top + dock_bottom) // 2
+    return DOCK_FULL if (y + height // 2) < midpoint else DOCK_LOWER
+
+
+def snap_dock_position(
+    rect: Any,
+    x: int,
+    y: int,
+    width: int = BAR_WIDTH,
+    height: int = BAR_HEIGHT,
+    mode: str | None = None,
+) -> tuple[int, int] | None:
+    """Return the dock origin when a release should snap, else ``None``.
+
+    Dragging into the upper half of the sidebar selects full-tab mode; the
+    lower half selects the default lower dock. An explicit ``mode`` overrides
+    that choice (used by the ``◫`` toggle button).
+    """
+    if not near_sidebar(rect, x, y, width, height):
+        return None
+    if mode is None:
+        mode = snap_dock_mode(rect, y, height)
+    return dock_position(rect, width, height, mode)
 
 
 class PatchBridgeToolbar(ctk.CTk):
@@ -132,6 +210,8 @@ class PatchBridgeToolbar(ctk.CTk):
         self._started_at = time.monotonic()  # watchdog grace period
         self._user_moved = False             # drag-position lock
         self._drag: dict[str, Any] = {}
+        self._dock_mode = DOCK_LOWER          # lower-sidebar / full-sidebar tab
+        self._dock_highlight = False
 
         self.title("PhotoCraft Selection & Patch Bridge")
         self.overrideredirect(True)
@@ -199,6 +279,12 @@ class PatchBridgeToolbar(ctk.CTk):
             font=self._font(12), command=self._snap_back,
         )
         self.snap_btn.pack(side="right", padx=(0, 1))
+        self.dock_btn = ctk.CTkButton(
+            tab_strip, text="◫", width=24, height=22, corner_radius=0,
+            fg_color="transparent", hover_color=PANEL, text_color=TEXT_SUB,
+            font=self._font(12), command=self._toggle_dock_mode,
+        )
+        self.dock_btn.pack(side="right")
         self.collapse_btn = ctk.CTkButton(
             tab_strip, text="–", width=24, height=22, corner_radius=0,
             fg_color="transparent", hover_color=PANEL, text_color=TEXT_SUB,
@@ -266,19 +352,19 @@ class PatchBridgeToolbar(ctk.CTk):
             fg_color=WELL, text_color=TEXT_SUB, font=self._font(10),
             border_width=1, border_color=WELL_BORDER,
         )
-        self.preview.pack(fill="both", padx=10, ipady=40)
+        self.preview.pack(fill="x", padx=10, ipady=26)  # ~82px well incl. text
         self.coords_label = ctk.CTkLabel(
             self.bar, text="X, Y · W×H", text_color=TEXT_SECTION,
             font=self._font(10), anchor="w",
         )
-        self.coords_label.pack(fill="x", padx=10, pady=(4, 6))
+        self.coords_label.pack(fill="x", padx=10, pady=(3, 4))
 
         # ------------------------------------------- section 3: replacement
         self._separator(self.bar)
         self._section_label(self.bar, "Replacement Input")
         self.drop_zone = ctk.CTkFrame(
             self.bar, fg_color=DROP_WELL, corner_radius=2, border_width=1,
-            border_color=WELL_BORDER, height=96,
+            border_color=WELL_BORDER, height=74,
         )
         self.drop_zone.pack(fill="x", padx=10)
         self.drop_zone.pack_propagate(False)
@@ -299,7 +385,7 @@ class PatchBridgeToolbar(ctk.CTk):
             border_width=1, border_color=WELL_BORDER,
             font=self._font(10), command=self._paste_image,
         )
-        self.paste_btn.pack(fill="x", padx=10, pady=(7, 6))
+        self.paste_btn.pack(fill="x", padx=10, pady=(5, 5))
 
         # ------------------------------------------------------------ footer
         footer = ctk.CTkFrame(self.bar, fg_color=FOOTER, corner_radius=0, height=30)
@@ -353,6 +439,46 @@ class PatchBridgeToolbar(ctk.CTk):
         widget.bind("<B1-Motion>", self._on_drag_move, add="+")
         widget.bind("<ButtonRelease-1>", self._on_drag_end, add="+")
 
+    def _host_rect(self) -> Any:
+        """PhotoCraft window rect, falling back to the screen work area."""
+        pid = self.core_pid or winwindow.find_pid_by_name(
+            ("photocraft.exe", "photocraft_core.exe")
+        )
+        hwnd = winwindow.find_main_window(pid) if pid else None
+        rect = winwindow.get_window_rect(hwnd) if hwnd else None
+        if rect is None:
+            rect = winwindow.Rect(
+                0, 0, int(self.winfo_screenwidth()), int(self.winfo_screenheight())
+            )
+        return rect
+
+    def _panel_size(self) -> tuple[int, int]:
+        return (
+            (BAR_WIDTH, BAR_HEIGHT)
+            if self.mode == winwindow.BAR
+            else (TAB_WIDTH, TAB_HEIGHT)
+        )
+
+    def _set_dock_highlight(self, active: bool) -> None:
+        if active == self._dock_highlight:
+            return
+        self._dock_highlight = active
+        try:
+            self.bar.configure(
+                border_width=2 if active else 1,
+                border_color=ACCENT if active else OUTER,
+            )
+            self.tab.configure(
+                border_width=2 if active else 1,
+                border_color=ACCENT if active else OUTER,
+            )
+        except Exception:  # pragma: no cover - torn down
+            pass
+        self._set_status(
+            "Release to Dock in Sidebar" if active else "No selection",
+            ACCENT if active else TEXT_SUB,
+        )
+
     def _on_drag_start(self, event: Any) -> None:
         try:
             self._drag = {"x": event.x_root, "y": event.y_root,
@@ -367,11 +493,32 @@ class PatchBridgeToolbar(ctk.CTk):
         y = self._drag["wy"] + (event.y_root - self._drag["y"])
         self.geometry(f"+{int(x)}+{int(y)}")
         self._user_moved = True
+        width, height = self._panel_size()
+        self._set_dock_highlight(
+            near_sidebar(self._host_rect(), int(x), int(y), width, height)
+        )
 
     def _on_drag_end(self, _event: Any) -> None:
+        if self._drag:
+            x, y = self.winfo_x(), self.winfo_y()
+            width, height = self._panel_size()
+            target = snap_dock_position(
+                self._host_rect(), int(x), int(y), width, height
+            )
+            if target is not None:
+                # Use the exact same half-decision snap_dock_position used.
+                self._dock_mode = snap_dock_mode(self._host_rect(), int(y), height)
+                self.geometry(f"{width}x{height}+{target[0]}+{target[1]}")
+                self._user_moved = False  # locked into the sidebar again
         self._drag = {}
+        self._set_dock_highlight(False)
 
     def _snap_back(self) -> None:
+        self._user_moved = False
+        self._position()
+
+    def _toggle_dock_mode(self) -> None:
+        self._dock_mode = DOCK_FULL if self._dock_mode == DOCK_LOWER else DOCK_LOWER
         self._user_moved = False
         self._position()
 
@@ -490,20 +637,9 @@ class PatchBridgeToolbar(ctk.CTk):
             if not self._destroyed:
                 self._schedule("position", 120, self._position)
             return
-        pid = self.core_pid or winwindow.find_pid_by_name(
-            ("photocraft.exe", "photocraft_core.exe")
-        )
-        hwnd = winwindow.find_main_window(pid) if pid else None
-        rect = winwindow.get_window_rect(hwnd) if hwnd else None
-        if rect is None:
-            rect = winwindow.Rect(
-                0, 0, int(self.winfo_screenwidth()), int(self.winfo_screenheight())
-            )
-        if self.mode == winwindow.BAR:
-            width, height = BAR_WIDTH, BAR_HEIGHT
-        else:
-            width, height = TAB_WIDTH, TAB_HEIGHT
-        x, y = sidebar_dock_position(rect, width, height)
+        rect = self._host_rect()
+        width, height = self._panel_size()
+        x, y = dock_position(rect, width, height, self._dock_mode)
         self.geometry(f"{width}x{height}+{x}+{y}")
         self._schedule("position", 120, self._position)
 
