@@ -26,6 +26,7 @@ import io
 import struct
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from PIL import Image
@@ -47,6 +48,7 @@ __all__ = [
 
 CF_DIB = 8
 PNG_FORMAT = "PNG"
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
 OPEN_RETRIES = 15
 OPEN_DELAY = 0.025
 GMEM_MOVEABLE = 0x0002
@@ -155,15 +157,29 @@ class Win32Backend:
         )
 
     def read(self) -> Image.Image | None:
+        """Read any image format the clipboard currently holds.
+
+        Browsers publish different formats when you right-click "Copy image":
+        Chrome/Edge usually offer a registered ``PNG``, sometimes ``CF_DIBV5``,
+        and copying a file puts ``CF_HDROP`` on the clipboard. We try, in order:
+        registered PNG, ``PIL.ImageGrab`` (which understands CF_DIBV5, CF_DIB
+        and CF_HDROP file lists), then raw ``CF_DIB``.
+        """
         win32clipboard, _ = self._open()
         try:
             png_id = win32clipboard.RegisterClipboardFormat(PNG_FORMAT)
             if win32clipboard.IsClipboardFormatAvailable(png_id):
                 data = win32clipboard.GetClipboardData(png_id)
                 if isinstance(data, bytes):
-                    image = Image.open(io.BytesIO(data))
-                    image.load()
-                    return image
+                    try:
+                        image = Image.open(io.BytesIO(data))
+                        image.load()
+                        return image
+                    except Exception:
+                        pass  # fall through to the other formats
+            grabbed = self._grab_clipboard()
+            if grabbed is not None:
+                return grabbed
             if win32clipboard.IsClipboardFormatAvailable(CF_DIB):
                 return dib_to_image(win32clipboard.GetClipboardData(CF_DIB))
             return None
@@ -176,6 +192,31 @@ class Win32Backend:
                 win32clipboard.CloseClipboard()
             except Exception:  # pragma: no cover - already closed
                 pass
+
+    @staticmethod
+    def _grab_clipboard() -> Image.Image | None:
+        """``PIL.ImageGrab`` fallback: CF_DIBV5, CF_DIB and CF_HDROP file lists."""
+        try:
+            from PIL import ImageGrab
+        except ImportError:  # pragma: no cover - Windows PIL ships it
+            return None
+        try:
+            grabbed = ImageGrab.grabclipboard()
+        except Exception:
+            return None
+        if isinstance(grabbed, Image.Image):
+            return grabbed
+        if isinstance(grabbed, list):
+            for item in grabbed:
+                candidate = Path(str(item))
+                if candidate.is_file() and candidate.suffix.lower() in IMAGE_SUFFIXES:
+                    try:
+                        image = Image.open(candidate)
+                        image.load()
+                        return image
+                    except Exception:
+                        continue
+        return None
 
     def write(self, image: Image.Image) -> ClipboardStatus:
         """Publish CF_DIB + PNG with retries, then verify the result."""

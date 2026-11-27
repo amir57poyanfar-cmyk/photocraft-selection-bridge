@@ -61,9 +61,37 @@ class TestClientIntegration(unittest.TestCase):
         patch = Image.new("RGBA", (40, 30), (200, 100, 50, 255))
         placed = self.client.place_at(patch, Selection(111, 222, 40, 30), name="Replaced Patch (40x30)")
         self.assertEqual(placed["finalBounds"][:2], [111, 222])
+        self.assertTrue(placed["verified"])
+        # file.placeEmbedded centres the layer over the socket, so no OS
+        # clipboard or focus is involved and no translation is needed.
+        self.assertEqual(placed["via"], "placeEmbedded")
+        self.assertEqual(self.server.placed_files[-1]["center"], [131.0, 237.0])
+        self.assertIn({"layer": placed["layer"], "name": "Replaced Patch (40x30)"}, self.server.renames)
+
+    def test_place_at_falls_back_to_clipboard_when_place_unavailable(self):
+        """Older builds that reject file.placeEmbedded still paste via clipboard."""
+        self.server.set_selection(111, 222, 40, 30)
+        original = self.server._dispatch
+
+        def dispatch(request, authed):
+            params = request.get("params") or {}
+            if (
+                request.get("method") == "engine.execute"
+                and params.get("command") == "file.placeEmbedded"
+            ):
+                return {"id": request.get("id"), "ok": False,
+                        "error": "unknown command `file.placeEmbedded`"}, authed
+            return original(request, authed)
+
+        with patch.object(self.server, "_dispatch", side_effect=dispatch):
+            patch_image = Image.new("RGBA", (40, 30), (10, 20, 30, 255))
+            placed = self.client.place_at(
+                patch_image, Selection(111, 222, 40, 30), name="Fallback Patch"
+            )
+        self.assertEqual(placed["via"], "clipboard")
+        self.assertEqual(placed["finalBounds"][:2], [111, 222])
         self.assertEqual(self.server.translations[-1]["dx"], 111 - (1200 - 40) // 2)
         self.assertEqual(self.server.translations[-1]["dy"], 222 - (800 - 30) // 2)
-        self.assertIn({"layer": placed["layer"], "name": "Replaced Patch (40x30)"}, self.server.renames)
 
     def test_full_round_trip_through_patch_manager(self):
         """Extract -> save -> replace with a resized image -> exact bounds."""
@@ -81,6 +109,29 @@ class TestClientIntegration(unittest.TestCase):
         self.assertEqual(len(named), 1)
         self.assertEqual(named[0]["bounds"][:2], [64, 48])
         self.assertEqual(named[0]["bounds"][2:], [32, 24])
+
+    def test_place_embedded_never_retries_after_socket_loss(self):
+        """A dropped socket may have delivered the command; never re-send it."""
+        from photocraft_client import ConnectionLost
+
+        client = PhotocraftClient.__new__(PhotocraftClient)
+        client.config = self.cfg
+        client._state = None
+        calls: list[dict] = []
+
+        def fake_run(command, params=None):
+            calls.append(params or {})
+            if len(calls) == 1:
+                raise ConnectionLost("socket closed")
+            return {}
+
+        client.run_command = fake_run
+        client.get_document_state = lambda: __import__("photocraft_client").DocumentState(1200, 800)
+        with self.assertRaises(ConnectionLost):
+            client._place_embedded(
+                Image.new("RGB", (4, 4)), Selection(1, 2, 4, 4)
+            )
+        self.assertEqual(len(calls), 1)
 
     def test_auth_failure_is_reported(self):
         self.cfg.control_token = "b" * 64

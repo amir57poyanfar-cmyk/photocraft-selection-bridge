@@ -414,6 +414,84 @@ class PhotocraftClient:
                 return [x, y, x + w, y + h]
         return None
 
+    @staticmethod
+    def _layer_count(state: DocumentState | None) -> int:
+        return len(state.layers or []) if state is not None else 0
+
+    def _place_embedded(
+        self, image: Image.Image, selection: Selection
+    ) -> dict[str, Any]:
+        """Insert pixels through PhotoCraft's own ``file.placeEmbedded``.
+
+        This goes over the control socket, so it never depends on which OS
+        window has focus and never depends on the Windows clipboard. PhotoCraft
+        documents ``{"path", "center", "smartObject": false, "fit": false}``;
+        ``center`` puts the image's middle at the locked selection centre.
+        """
+        temp_dir = Path(getattr(self.config, "temp_dir", ".")).expanduser()
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        path = temp_dir / f"bridge_place_{int(time.time() * 1000)}_{threading.get_ident()}.png"
+        image.convert("RGBA").save(path, "PNG")
+        before = self.get_document_state()
+        try:
+            placed: Any = None
+            last_error: PhotocraftError | None = None
+            # ``center`` is a documented option of Place Embedded. Older builds
+            # may reject it; retry without it rather than losing the paste.
+            attempts = (
+                {
+                    "path": str(path),
+                    "center": [
+                        selection.x + selection.width / 2,
+                        selection.y + selection.height / 2,
+                    ],
+                    "smartObject": False,
+                    "fit": False,
+                },
+                {"path": str(path), "smartObject": False, "fit": False},
+                {"path": str(path)},
+            )
+            for params in attempts:
+                try:
+                    placed = self.run_command("file.placeEmbedded", params)
+                    break
+                except ConnectionLost:
+                    # A dropped socket may have delivered the command already;
+                    # retrying could place the image twice.
+                    raise
+                except PhotocraftError as exc:
+                    last_error = exc
+                    message = str(exc).lower()
+                    if "unknown command" in message or "unknown method" in message:
+                        raise
+                    # Parameter rejection (e.g. unsupported "center"): try the
+                    # simpler form once more, still on the same connection.
+            if placed is None:
+                raise last_error or RemoteError(
+                    "file.placeEmbedded", "PhotoCraft could not place the image"
+                )
+            after = self.get_document_state()
+            if self._layer_count(after) <= self._layer_count(before):
+                raise RemoteError(
+                    "file.placeEmbedded",
+                    "PhotoCraft reported success but no new layer appeared on the canvas",
+                )
+            layer_id = None
+            if isinstance(placed, dict):
+                layer_id = placed.get("layer")
+            if layer_id is None and after.layers:
+                layer_id = after.layers[-1].get("id")
+            bounds = self._layer_bounds(layer_id)
+            return {
+                "layer": layer_id,
+                "bounds": bounds,
+                "via": "placeEmbedded",
+                "verified": True,
+                "layerCount": [self._layer_count(before), self._layer_count(after)],
+            }
+        finally:
+            _cleanup_path(path)
+
     def _paste_image(self, image: Image.Image) -> dict[str, Any]:
         """Insert ``image`` via clipboard + ``edit.paste``."""
         try:
@@ -515,12 +593,24 @@ class PhotocraftClient:
     ) -> dict[str, Any]:
         """Paste ``image`` and translate it to the exact ``selection`` origin.
 
-        ``edit.paste`` centres the layer; the real bounds are read back and the
-        delta is applied with ``layer.translate``. Placement calls never retry,
-        so a dropped socket can never double-place.
+        ``file.placeEmbedded`` is tried first: it moves pixels over the control
+        socket, so it does not depend on OS focus or the Windows clipboard. If
+        this build does not expose it, ``edit.paste`` is the fallback. The real
+        bounds are read back and the delta is applied with ``layer.translate``.
+        Placement calls never retry, so a dropped socket cannot double-place.
         """
-        placed = self._paste_image(image)
+        try:
+            placed = self._place_embedded(image, selection)
+        except NoDocumentError:
+            raise
+        except PhotocraftError as exc:
+            log.warning("file.placeEmbedded unavailable (%s); using edit.paste", exc)
+            placed = self._paste_image(image)
         layer_id = placed["layer"]
+        if layer_id is None:
+            raise RemoteError(
+                "place_at", "PhotoCraft did not report a layer for the pasted image"
+            )
         bounds = placed.get("bounds")
         if bounds is not None and len(bounds) == 4:
             dx = int(round(selection.x - float(bounds[0])))
@@ -542,11 +632,45 @@ class PhotocraftClient:
                 ]
             else:
                 placed["finalBounds"] = list(bounds)
+        if placed.get("finalBounds") is None:
+            # No bounds from the paste result: read the layer back so callers
+            # can still verify the exact origin rather than guessing.
+            final = self._layer_bounds(layer_id)
+            placed["finalBounds"] = final
+        if placed.get("finalBounds") is not None:
+            final = placed["finalBounds"]
+            placed["verified"] = (
+                abs(float(final[0]) - selection.x) <= 1
+                and abs(float(final[1]) - selection.y) <= 1
+            )
+            if not placed["verified"]:
+                raise RemoteError(
+                    "place_at",
+                    f"layer landed at {final[:2]}, expected "
+                    f"[{selection.x}, {selection.y}]",
+                )
         if name:
             placed["renamed"] = self.rename_layer(layer_id, name)
         if remove_layer is not None:
             placed["removedLayer"] = self.remove_layer(remove_layer)
         return placed
+
+    def activate_panel(self, panel: str = "layers") -> bool:
+        """Activate a PhotoCraft panel tab via its own ``window.panel.activate``.
+
+        PhotoCraft is an egui app with a fixed set of panels; this is the only
+        supported way to switch tabs from outside the process. Unknown panel
+        names are reported as ``False`` rather than raising.
+        """
+        for params in ({"panel": panel}, {"name": panel}):
+            try:
+                self.run_command("window.panel.activate", params)
+                return True
+            except PhotocraftError as exc:
+                if "unknown command" in str(exc).lower():
+                    return False
+                log.debug("Could not activate panel %s: %s", panel, exc)
+        return False
 
     def ping(self) -> bool:
         try:

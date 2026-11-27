@@ -49,6 +49,7 @@ class MockPhotocraft:
         self.requests: list[dict[str, Any]] = []
         self.translations: list[dict[str, Any]] = []
         self.renames: list[dict[str, Any]] = []
+        self.placed_files: list[dict[str, Any]] = []
         self._server: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -222,6 +223,36 @@ class MockPhotocraft:
             cparams = params.get("params") or {}
             if command == "document.inspect":
                 return ok(self._inspect()), authed
+            if command == "file.placeEmbedded":
+                from PIL import Image as _Image
+
+                path = cparams.get("path")
+                if not path or not Path(path).is_file():
+                    return err("file.placeEmbedded: file not found"), authed
+                image = _Image.open(path)
+                image.load()
+                self.placed_files.append(dict(cparams))
+                layer_id = self._next_layer
+                self._next_layer += 1
+                center = cparams.get("center")
+                if center:
+                    cx, cy = float(center[0]), float(center[1])
+                    left = int(round(cx - image.width / 2))
+                    top = int(round(cy - image.height / 2))
+                else:
+                    left = (self.width - image.width) // 2
+                    top = (self.height - image.height) // 2
+                self.layers.insert(
+                    0,
+                    {
+                        "id": layer_id,
+                        "name": Path(path).stem,
+                        "bounds": [left, top, image.width, image.height],
+                        "kind": "Pixel",
+                    },
+                )
+                self.active_layer = layer_id
+                return ok({"layer": layer_id, "name": Path(path).stem}), authed
             if command == "layer.translate":
                 target = cparams.get("layer", self.active_layer)
                 dx, dy = int(cparams.get("dx", 0)), int(cparams.get("dy", 0))

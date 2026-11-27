@@ -699,12 +699,39 @@ class PatchBridgeToolbar(ctk.CTk):
         log.info("Watchdog: PhotoCraft (pid=%s) is gone; closing toolbar", self.core_pid)
         return False
 
+    def _follow_photocraft(self) -> None:
+        """Mirror PhotoCraft's visibility so the panel behaves like its tab.
+
+        egui has no child-window hierarchy, so the panel stays a top-level
+        window but hides/restores with PhotoCraft and never floats above other
+        apps while PhotoCraft itself is hidden or minimized.
+        """
+        if self._user_moved:
+            return
+        try:
+            pid = self.core_pid or winwindow.find_pid_by_name(
+                ("photocraft.exe", "photocraft_core.exe")
+            )
+            hwnd = winwindow.find_main_window(pid) if pid else None
+            if not hwnd:
+                return
+            visible = bool(winwindow.is_window_visible(hwnd))
+            if visible:
+                if not self.winfo_viewable():
+                    self.deiconify()
+                self.lift()
+            elif self.winfo_viewable():
+                self.withdraw()
+        except Exception as exc:  # pragma: no cover - defensive
+            log.debug("Could not follow PhotoCraft visibility: %s", exc)
+
     def _poll(self) -> None:
         if self._destroyed:
             return
         if not self._check_watchdog():
             self.stop()
             return
+        self._follow_photocraft()
         self._schedule("poll", POLL_MS, self._poll)
 
     # ----------------------------------------------------------------- status

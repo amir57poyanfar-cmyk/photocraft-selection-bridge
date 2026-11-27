@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import unittest
+import unittest.mock
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -18,6 +19,54 @@ from patch_manager import PatchManager
 from photocraft_client import Selection
 
 from test_patch_manager import FakeClient
+
+
+class TestPhotoCraftTabBehavior(unittest.TestCase):
+    def test_follow_hides_panel_when_photocraft_hidden(self):
+        bar = ui.PatchBridgeToolbar.__new__(ui.PatchBridgeToolbar)
+        bar._destroyed = False
+        bar._user_moved = False
+        bar.core_pid = 7
+        events: list[str] = []
+        bar.winfo_viewable = lambda: True
+        bar.withdraw = lambda: events.append("withdraw")
+        bar.deiconify = lambda: events.append("deiconify")
+        bar.lift = lambda: events.append("lift")
+        with unittest.mock.patch.object(ui.winwindow, "find_main_window", return_value=99), \
+             unittest.mock.patch.object(ui.winwindow, "is_window_visible", return_value=False):
+            bar._follow_photocraft()
+        self.assertEqual(events, ["withdraw"])
+
+    def test_follow_restores_panel_when_photocraft_visible(self):
+        bar = ui.PatchBridgeToolbar.__new__(ui.PatchBridgeToolbar)
+        bar._destroyed = False
+        bar._user_moved = False
+        bar.core_pid = 7
+        events: list[str] = []
+        bar.winfo_viewable = lambda: False
+        bar.withdraw = lambda: events.append("withdraw")
+        bar.deiconify = lambda: events.append("deiconify")
+        bar.lift = lambda: events.append("lift")
+        with unittest.mock.patch.object(ui.winwindow, "find_main_window", return_value=99), \
+             unittest.mock.patch.object(ui.winwindow, "is_window_visible", return_value=True):
+            bar._follow_photocraft()
+        self.assertEqual(events, ["deiconify", "lift"])
+
+    def test_follow_skips_user_moved_panel(self):
+        bar = ui.PatchBridgeToolbar.__new__(ui.PatchBridgeToolbar)
+        bar._user_moved = True
+        bar.winfo_viewable = lambda: True
+        bar.withdraw = lambda: self.fail("must not move a user-positioned panel")
+        bar._follow_photocraft()
+
+    def test_activate_panel_uses_native_command(self):
+        from photocraft_client import PhotocraftClient
+
+        client = PhotocraftClient.__new__(PhotocraftClient)
+        calls: list[tuple[str, dict]] = []
+        client.run_command = lambda cmd, params=None: calls.append((cmd, params))
+        self.assertTrue(client.activate_panel("layers"))
+        self.assertEqual(calls, [("window.panel.activate", {"panel": "layers"})])
 
 
 class TestConfigDefaults(unittest.TestCase):

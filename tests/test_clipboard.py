@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+import unittest.mock
 from typing import Any
 
 from PIL import Image
@@ -149,6 +150,49 @@ class TestClipboardRoundTrip(ClipboardTestCase):
             self.assertIsNone(clipboard_image.read_image())
         finally:
             clipboard_image.set_backend(previous)
+
+
+class TestBrowserClipboardFormats(ClipboardTestCase):
+    def test_imagegrab_fallback_reads_dibv5_style_image(self):
+        """Browsers often publish CF_DIBV5 only; ImageGrab handles that."""
+        expected = Image.new("RGBA", (9, 7), (5, 100, 200, 255))
+        with unittest.mock.patch.object(
+            clipboard_image.Win32Backend, "_grab_clipboard", return_value=expected
+        ):
+            result = clipboard_image.read_image()
+        self.assertIsNotNone(result)
+        self.assertEqual(result.size, (9, 7))
+        self.assertEqual(result.getpixel((0, 0)), (5, 100, 200, 255))
+
+    def test_imagegrab_fallback_reads_hdrop_file_list(self):
+        """Copying an image file in Explorer/ChatGPT puts CF_HDROP on the clip."""
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "copied.png"
+            Image.new("RGB", (6, 4), (220, 10, 20)).save(path)
+            grabbed = clipboard_image.Win32Backend._grab_clipboard
+            with unittest.mock.patch(
+                "PIL.ImageGrab.grabclipboard", return_value=[str(path)]
+            ):
+                result = grabbed()
+        self.assertIsNotNone(result)
+        self.assertEqual(result.size, (6, 4))
+
+    def test_invalid_png_falls_through_to_imagegrab(self):
+        png_id = self.fake.RegisterClipboardFormat("PNG")
+        self.fake.data[png_id] = b"not a png"
+        expected = Image.new("RGB", (3, 3), (1, 2, 3))
+        with unittest.mock.patch.object(
+            clipboard_image.Win32Backend, "_grab_clipboard", return_value=expected
+        ):
+            result = clipboard_image.read_image()
+        self.assertIsNotNone(result)
+        self.assertEqual(result.getpixel((0, 0)), (1, 2, 3))
+
+    def test_image_suffixes_include_webp_and_jpeg(self):
+        self.assertTrue({".webp", ".jpeg", ".png"}.issubset(clipboard_image.IMAGE_SUFFIXES))
 
 
 class TestClipboardRetry(ClipboardTestCase):
