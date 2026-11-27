@@ -251,7 +251,7 @@ class PatchBridgeToolbar(ctk.CTk):
         self.format_var = ctk.StringVar(value=self.cfg.export_format)
         self.format_menu = ctk.CTkSegmentedButton(
             row, values=list(FORMATS), variable=self.format_var, height=26,
-            fg_color=SURFACE, selected_color=NEON_VIOLET, selected_text_color="#ffffff",
+            fg_color=SURFACE, selected_color=NEON_VIOLET,
             unselected_color=SURFACE_HI, text_color=MUTED, font=ctk.CTkFont(size=10),
             command=self._format_changed,
         )
