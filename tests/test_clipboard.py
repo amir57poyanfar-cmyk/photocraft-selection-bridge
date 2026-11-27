@@ -1,0 +1,116 @@
+"""Headless clipboard tests: PNG/DIB round-trip with a fake win32clipboard."""
+
+from __future__ import annotations
+
+import unittest
+
+from PIL import Image
+
+import clipboard_image
+
+
+class FakeClipboard:
+    """In-memory stand-in for win32clipboard with PNG + CF_DIB slots."""
+
+    def __init__(self) -> None:
+        self.data: dict[int, bytes] = {}
+        self.open_count = 0
+        self.close_count = 0
+        self.formats: dict[str, int] = {"PNG": 49374}
+
+    def RegisterClipboardFormat(self, name: str) -> int:
+        if name not in self.formats:
+            self.formats[name] = max(self.formats.values()) + 1
+        return self.formats[name]
+
+    def OpenClipboard(self) -> None:
+        self.open_count += 1
+
+    def CloseClipboard(self) -> None:
+        self.close_count += 1
+
+    def EmptyClipboard(self) -> None:
+        self.data.clear()
+
+    def SetClipboardData(self, fmt: int, value: bytes) -> None:
+        self.data[fmt] = value
+
+    def GetClipboardData(self, fmt: int) -> bytes:
+        return self.data[fmt]
+
+    def IsClipboardFormatAvailable(self, fmt: int) -> bool:
+        return fmt in self.data
+
+
+class ClipboardTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fake = FakeClipboard()
+        self.previous = clipboard_image.set_backend(clipboard_image.Win32Backend(self.fake))
+
+    def tearDown(self) -> None:
+        clipboard_image.set_backend(self.previous)
+
+
+class TestClipboardRoundTrip(ClipboardTestCase):
+    def test_write_publishes_png_and_cf_dib(self):
+        image = Image.new("RGBA", (13, 9), (10, 20, 30, 255))
+        clipboard_image.write_image(image)
+        self.assertIn(clipboard_image.CF_DIB, self.fake.data)
+        png_id = self.fake.RegisterClipboardFormat("PNG")
+        self.assertIn(png_id, self.fake.data)
+        self.assertEqual(self.fake.open_count, self.fake.close_count)
+
+    def test_png_roundtrip_preserves_alpha(self):
+        image = Image.new("RGBA", (12, 10), (200, 30, 40, 128))
+        clipboard_image.write_image(image)
+        result = clipboard_image.read_image()
+        self.assertIsNotNone(result)
+        self.assertEqual(result.size, (12, 10))
+        self.assertEqual(result.mode, "RGBA")
+        self.assertEqual(result.getpixel((0, 0))[3], 128)
+
+    def test_cf_dib_fallback_roundtrip(self):
+        image = Image.new("RGB", (17, 11), (12, 34, 56))
+        dib = clipboard_image.image_to_dib(image)
+        restored = clipboard_image.dib_to_image(dib)
+        self.assertIsNotNone(restored)
+        self.assertEqual(restored.size, (17, 11))
+        self.assertEqual(restored.getpixel((0, 0))[:3], (12, 34, 56))
+
+    def test_read_prefers_png_over_dib(self):
+        image = Image.new("RGBA", (5, 5), (0, 255, 0, 77))
+        clipboard_image.write_image(image)
+        result = clipboard_image.read_image()
+        self.assertEqual(result.getpixel((0, 0))[3], 77)
+
+    def test_read_empty_clipboard_returns_none(self):
+        self.assertIsNone(clipboard_image.read_image())
+
+    def test_clear_releases_clipboard(self):
+        clipboard_image.write_image(Image.new("RGB", (2, 2)))
+        clipboard_image.clear_clipboard()
+        self.assertEqual(self.fake.data, {})
+        self.assertEqual(self.fake.open_count, self.fake.close_count)
+
+    def test_dib_to_image_rejects_short_payload(self):
+        self.assertIsNone(clipboard_image.dib_to_image(b"\x00" * 12))
+
+    def test_write_none_raises(self):
+        with self.assertRaises(clipboard_image.ClipboardError):
+            clipboard_image.write_image(None)  # type: ignore[arg-type]
+
+    def test_memory_backend_roundtrip(self):
+        previous = clipboard_image.set_backend(clipboard_image.MemoryBackend())
+        try:
+            image = Image.new("RGBA", (4, 4), (1, 2, 3, 4))
+            clipboard_image.write_image(image)
+            result = clipboard_image.read_image()
+            self.assertEqual(result.getpixel((0, 0)), (1, 2, 3, 4))
+            clipboard_image.clear_clipboard()
+            self.assertIsNone(clipboard_image.read_image())
+        finally:
+            clipboard_image.set_backend(previous)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
