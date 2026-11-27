@@ -11,21 +11,22 @@ from patch_manager import PatchManager
 from photocraft_client import Selection
 
 
-class TestNeonHelpers(unittest.TestCase):
-    def test_neon_at_is_deterministic(self):
-        self.assertEqual(ui.neon_at(0.0), ui.NEON_CYAN)
-        self.assertEqual(ui.neon_at(1.0), ui.NEON_CYAN)
-        # 0.5 is halfway through the cyan->violet stop, not the violet stop itself.
-        self.assertEqual(ui.neon_at(1 / 3), ui.NEON_VIOLET)
+class TestNativePalette(unittest.TestCase):
+    def test_native_gray_palette(self):
+        self.assertEqual(ui.TAB_BAR, "#383838")
+        self.assertEqual(ui.PANEL, "#535353")
+        self.assertEqual(ui.TOOLBAR, "#4A4A4A")
+        self.assertEqual(ui.FOOTER, "#474747")
+        self.assertEqual(ui.OUTER, "#2B2B2B")
 
-    def test_ease_out(self):
-        self.assertEqual(ui.ease_out(0), 0)
-        self.assertEqual(ui.ease_out(1), 1)
-        self.assertGreater(ui.ease_out(0.5), 0.5)
+    def test_native_blue_accent(self):
+        self.assertEqual(ui.ACCENT, "#1473E6")
+        self.assertEqual(ui.ACCENT_HOVER, "#2680EB")
 
-    def test_palette(self):
-        self.assertEqual(ui.BG, "#0D0F17")
-        self.assertEqual(ui.ACCENT, "#00F5D4")
+    def test_no_neon_helpers_remain(self):
+        self.assertFalse(hasattr(ui, "neon_at"))
+        self.assertFalse(hasattr(ui, "ease_out"))
+        self.assertFalse(hasattr(ui, "NeonBorder"))
 
 
 class TestRTLStatus(unittest.TestCase):
