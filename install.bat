@@ -14,6 +14,7 @@ set "PHOTO_DIR=E:\PhotoCraft"
 set "CORE_EXE=%PHOTO_DIR%\photocraft_core.exe"
 set "LAUNCHER_EXE=%PHOTO_DIR%\photocraft.exe"
 set "ORIGINAL_EXE=%PHOTO_DIR%\photocraft_original.exe"
+set "REAL_EXE=%PHOTO_DIR%\PhotoCraft.real.exe"
 
 echo   App folder   : %APP_DIR%
 echo   PhotoCraft   : %PHOTO_DIR%
@@ -25,31 +26,66 @@ if not exist "%PHOTO_DIR%" (
     exit /b 1
 )
 
-REM ---------------------------------------------------------------- 1. backup
+REM ------------------------------------------------- 1. preserve original binary
 echo [1/5] Preparing the PhotoCraft binary...
-if exist "%CORE_EXE%" (
-    echo       Already installed: photocraft_core.exe exists.
+
+REM The ai-scatch wrapper used PhotoCraft.real.exe. Keep that name intact.
+if exist "%REAL_EXE%" (
+    echo       Found ai-scatch original: PhotoCraft.real.exe
+    if not exist "%ORIGINAL_EXE%" (
+        copy /Y "%REAL_EXE%" "%ORIGINAL_EXE%" >nul
+    )
 ) else (
-    if not exist "%LAUNCHER_EXE%" (
-        echo [ERROR] Neither photocraft.exe nor photocraft_core.exe found in:
-        echo         %PHOTO_DIR%
+    if exist "%ORIGINAL_EXE%" (
+        echo       Original preserved: photocraft_original.exe
+    ) else (
+        REM No backup yet. photocraft_core.exe is the real binary if present.
+        if exist "%CORE_EXE%" (
+            echo       Using photocraft_core.exe as the original source.
+            copy /Y "%CORE_EXE%" "%ORIGINAL_EXE%" >nul
+        ) else (
+            if exist "%LAUNCHER_EXE%" (
+                echo       Backing up photocraft.exe -^> photocraft_original.exe
+                copy /Y "%LAUNCHER_EXE%" "%ORIGINAL_EXE%" >nul
+            ) else (
+                echo [ERROR] No PhotoCraft executable found in %PHOTO_DIR%
+                pause
+                exit /b 1
+            )
+        )
+    )
+)
+if not exist "%ORIGINAL_EXE%" (
+    echo [ERROR] Could not preserve the original PhotoCraft binary.
+    pause
+    exit /b 1
+)
+
+REM Ensure the core binary exists. If an older wrapper left only a shim at
+REM photocraft.exe, restore the real binary from the preserved original.
+if not exist "%CORE_EXE%" (
+    echo       Restoring photocraft_core.exe from the preserved original...
+    copy /Y "%ORIGINAL_EXE%" "%CORE_EXE%" >nul
+    if errorlevel 1 (
+        echo [ERROR] Could not restore photocraft_core.exe.
         pause
         exit /b 1
     )
-    echo       Backing up photocraft.exe -^> photocraft_original.exe
-    if not exist "%ORIGINAL_EXE%" (
-        copy /Y "%LAUNCHER_EXE%" "%ORIGINAL_EXE%" >nul
-        if errorlevel 1 (
-            echo [ERROR] Could not create the backup copy.
-            pause
-            exit /b 1
-        )
+)
+
+REM Detect an existing wrapper at photocraft.exe. The real PhotoCraft binary
+REM is ~170 MB; a wrapper is a few MB. Replace it cleanly.
+set "WRAPPER_DETECTED=0"
+if exist "%LAUNCHER_EXE%" (
+    for %%F in ("%LAUNCHER_EXE%") do (
+        if %%~zF LSS 50000000 set "WRAPPER_DETECTED=1"
     )
-    echo       Renaming photocraft.exe -^> photocraft_core.exe
-    move /Y "%LAUNCHER_EXE%" "%CORE_EXE%" >nul
-    if errorlevel 1 (
-        echo [ERROR] Could not rename the binary. Is PhotoCraft still running?
-        echo         Close PhotoCraft and run install.bat again.
+)
+if "%WRAPPER_DETECTED%"=="1" (
+    echo       Existing launcher shim detected; it will be replaced.
+    del /Q "%LAUNCHER_EXE%" >nul 2>nul
+    if exist "%LAUNCHER_EXE%" (
+        echo [ERROR] Could not remove the old wrapper. Close PhotoCraft and retry.
         pause
         exit /b 1
     )
@@ -142,12 +178,21 @@ if errorlevel 1 (
     echo [WARN] Compilation verification failed.
 )
 
+echo       Core binary : %CORE_EXE%
+echo       Original    : %ORIGINAL_EXE%
+echo       Launcher    : %LAUNCHER_EXE%
+echo       Python      : %PYW%
+if not exist "%PYW%" (
+    echo [WARN] venv pythonw.exe missing; launcher will fall back to system Python.
+)
+
 echo.
 echo ============================================================
 echo   Done.
 echo.
 echo   Launch PhotoCraft as you normally would. The Patch Bridge
 echo   toolbar starts with it and closes when PhotoCraft closes.
+echo   Diagnostics: %APP_DIR%\bridge.log
 echo.
 echo   To undo everything: run uninstall.bat
 echo ============================================================

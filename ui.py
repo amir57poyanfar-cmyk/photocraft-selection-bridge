@@ -33,6 +33,29 @@ from patch_manager import PatchError, PatchManager
 from photocraft_client import PhotocraftError
 
 log = logging.getLogger(__name__)
+BRIDGE_LOG = Path(__file__).resolve().parent / "bridge.log"
+
+
+def setup_bridge_logging() -> None:
+    """Write every startup/import/Tk failure to bridge.log.
+
+    Under ``pythonw.exe`` there is no console and no stderr, so without this a
+    failed toolbar is completely invisible. Called at the very top of main()
+    and again around window construction.
+    """
+    try:
+        BRIDGE_LOG.parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.FileHandler(str(BRIDGE_LOG), encoding="utf-8")
+        handler.setFormatter(logging.Formatter(
+            "%(asctime)s %(levelname)-7s %(name)s %(message)s", "%Y-%m-%d %H:%M:%S"
+        ))
+        root = logging.getLogger()
+        root.setLevel(logging.INFO)
+        root.addHandler(handler)
+        root.info("=== toolbar start (pid=%s) ===", __import__("os").getpid())
+    except Exception:
+        pass
+
 
 # ------------------------------------------------------------------ palette
 BG = "#0D0F17"
@@ -334,6 +357,16 @@ class PatchBridgeToolbar(ctk.CTk):
             self._cancel(key)
         self._neon.stop()
         drop_zone.reject_files(self._hwnd())
+        # Restore the original WndProc before Tk destroys the HWND, otherwise
+        # Windows keeps calling a callback whose Python object is gone.
+        try:
+            if getattr(self, "_old_wndproc", 0) and getattr(self, "_hook_hwnd", 0):
+                ctypes.windll.user32.SetWindowLongPtrW(
+                    ctypes.c_void_p(self._hook_hwnd), -4, ctypes.c_void_p(self._old_wndproc)
+                )
+                self._old_wndproc = 0
+        except Exception:  # pragma: no cover
+            pass
         try:
             self.unbind_all("<Control-KeyPress>")
         except Exception:  # pragma: no cover
@@ -351,8 +384,16 @@ class PatchBridgeToolbar(ctk.CTk):
             return 0
 
     def _install_drop_target(self) -> None:
+        # Tk may not have realised the native HWND yet. Force geometry/idle
+        # work first; otherwise DragAcceptFiles gets a zero handle and the
+        # WM_DROPFILES hook is never installed.
+        try:
+            self.update_idletasks()
+        except Exception:  # pragma: no cover - torn down
+            pass
         hwnd = self._hwnd()
         if not hwnd:
+            log.info("HWND not ready; retrying drop target registration")
             self.after(120, self._install_drop_target)
             return
         drop_zone.accept_files(hwnd)
@@ -361,16 +402,34 @@ class PatchBridgeToolbar(ctk.CTk):
         try:
             from ctypes import wintypes
 
+            user32 = ctypes.windll.user32
+            # CRITICAL: SetWindowLongPtrW's default restype is c_long (32-bit).
+            # On 64-bit Windows it silently truncates the returned WndProc
+            # pointer; forwarding the first message then crashes the process.
+            user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+            user32.SetWindowLongPtrW.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p
+            ]
+            user32.CallWindowProcW.restype = ctypes.c_longlong
+            user32.CallWindowProcW.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint,
+                wintypes.WPARAM, wintypes.LPARAM,
+            ]
             self._wndproc_type = ctypes.WINFUNCTYPE(
                 ctypes.c_longlong, wintypes.HWND, ctypes.c_uint,
                 wintypes.WPARAM, wintypes.LPARAM,
             )
-            self._old_wndproc = ctypes.windll.user32.SetWindowLongPtrW(
-                ctypes.c_void_p(hwnd), -4, ctypes.cast(self._wndproc_type(self._on_wndproc), ctypes.c_void_p)
+            # Keep a strong reference: ctypes does not retain the callback and
+            # a garbage-collected WndProc means an instant access violation.
+            self._wndproc_callback = self._wndproc_type(self._on_wndproc)
+            previous = user32.SetWindowLongPtrW(
+                ctypes.c_void_p(hwnd), -4, ctypes.cast(self._wndproc_callback, ctypes.c_void_p)
             )
+            self._old_wndproc = int(previous or 0)
             self._hook_hwnd = hwnd
+            log.info("WM_DROPFILES hook installed on hwnd=%s", hwnd)
         except Exception as exc:  # pragma: no cover - non-Windows / older Tk
-            log.debug("Could not hook WM_DROPFILES: %s", exc)
+            log.warning("Could not hook WM_DROPFILES: %s", exc, exc_info=True)
 
     def _on_wndproc(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
         if msg == drop_zone.WM_DROPFILES:
@@ -622,19 +681,29 @@ class PatchBridgeToolbar(ctk.CTk):
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="PhotoCraft Selection & Patch Bridge")
-    parser.add_argument("--core-pid", type=int, default=0)
-    parser.add_argument("--port", type=int, default=0)
-    args = parser.parse_args(argv)
+    setup_bridge_logging()
+    try:
+        parser = argparse.ArgumentParser(description="PhotoCraft Selection & Patch Bridge")
+        parser.add_argument("--core-pid", type=int, default=0)
+        parser.add_argument("--port", type=int, default=0)
+        args = parser.parse_args(argv)
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    winwindow.set_dpi_aware()
-    config = get_config()
-    if args.port:
-        config.photocraft_port = args.port
-    app = PatchBridgeToolbar(config=config, core_pid=args.core_pid)
-    app.mainloop()
-    return 0
+        log.info("Toolbar main: core-pid=%s port=%s", args.core_pid, args.port)
+        winwindow.set_dpi_aware()
+        config = get_config()
+        if args.port:
+            config.photocraft_port = args.port
+        log.info("Creating toolbar window")
+        app = PatchBridgeToolbar(config=config, core_pid=args.core_pid)
+        log.info("Toolbar window created; entering mainloop")
+        app.mainloop()
+        log.info("Toolbar mainloop exited")
+        return 0
+    except BaseException as exc:
+        # Under pythonw there is no console: log the full traceback instead of
+        # dying silently. Re-raise so the process exit code still signals failure.
+        log.error("Toolbar startup failed: %s", exc, exc_info=True)
+        raise
 
 
 if __name__ == "__main__":

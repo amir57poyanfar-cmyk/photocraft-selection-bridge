@@ -2,8 +2,16 @@
 
 Compiled to ``E:\\PhotoCraft\\photocraft.exe`` by ``install.bat``. Every normal
 launch path (shortcut, Start Menu, double-click, open-with) hits this wrapper.
-No console output; failures go to ``launcher.log`` and, where it matters, a
-message box.
+No console output: every diagnostic goes to ``bridge.log`` so a silent
+``pythonw.exe`` failure is still visible.
+
+Modes
+-----
+* **fresh launch** - start ``photocraft_core.exe`` with the control port, then
+  start the toolbar. The toolbar is a *detached* process: the launcher must not
+  terminate it when PhotoCraft is already running or when this wrapper exits.
+* **attach** - ``--attach`` (or an already-running core with no files) starts
+  only the toolbar against the running PhotoCraft instance.
 """
 
 from __future__ import annotations
@@ -31,25 +39,29 @@ PHOTOCRAFT_DIR = Path("E:/PhotoCraft")
 CORE_EXE_NAME = "photocraft_core.exe"
 LAUNCHER_EXE_NAME = "photocraft.exe"
 DEFAULT_PORT = 8765
-LOG_PATH = APP_DIR / "launcher.log"
+LOG_PATH = APP_DIR / "bridge.log"
+LEGACY_LOG_PATH = APP_DIR / "launcher.log"
 PORT_WAIT_S = 20.0
 POLL_S = 0.25
 
 
 def setup_logging() -> None:
+    """File logging that works under a console-less pythonw/PyInstaller binary."""
     try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         logging.basicConfig(
             filename=str(LOG_PATH), level=logging.INFO,
-            format="%(asctime)s %(levelname)-7s %(message)s",
+            format="%(asctime)s %(levelname)-7s %(name)s %(message)s",
             datefmt="%Y-%m-%d %H:%M:%S", filemode="a",
         )
+        logging.getLogger().info("=== launcher start (pid=%s) ===", os.getpid())
     except Exception:
         logging.disable(logging.CRITICAL)
 
 
 def log(message: str, *args: Any) -> None:
     try:
-        logging.info(message, *args)
+        logging.getLogger("launcher").info(message, *args)
     except Exception:
         pass
 
@@ -129,6 +141,34 @@ def build_core_command(
     ]
     command.extend(str(a) for a in forwarded)
     return command
+
+
+def resolve_python(app_dir: Path | None = None) -> tuple[Path | None, str]:
+    """Find a pythonw/python executable for the toolbar.
+
+    Order: project venv pythonw, system pythonw, project venv python, system
+    python. Returns ``(path, label)``; ``(None, ...)`` means nothing usable.
+    """
+    base = Path(app_dir) if app_dir else APP_DIR
+    candidates = [
+        (base / ".venv" / "Scripts" / "pythonw.exe", "venv pythonw"),
+        (base / ".venv" / "Scripts" / "python.exe", "venv python"),
+    ]
+    # PATH lookup for system pythonw/python.
+    for name, label in (("pythonw.exe", "system pythonw"), ("python.exe", "system python")):
+        found = None
+        try:
+            import shutil
+
+            found = shutil.which(name)
+        except Exception:
+            pass
+        if found:
+            candidates.append((Path(found), label))
+    for path, label in candidates:
+        if path.is_file():
+            return path, label
+    return None, "none"
 
 
 def build_ui_command(pythonw: Path, ui_script: Path, core_pid: int, port: int = DEFAULT_PORT) -> list[str]:
@@ -247,10 +287,55 @@ def open_in_running_instance(files: Sequence[str], port: int = DEFAULT_PORT) -> 
     return 0 if opened else 6
 
 
+def start_toolbar(core_pid: int, port: int = DEFAULT_PORT) -> subprocess.Popen | None:
+    """Spawn the toolbar as a DETACHED process so it outlives this wrapper.
+
+    stdout/stderr are redirected to ``bridge.log`` instead of DEVNULL: a crash
+    under pythonw is otherwise completely silent.
+    """
+    pythonw, label = resolve_python()
+    ui_script = APP_DIR / "ui.py"
+    if pythonw is None or not ui_script.is_file():
+        missing = pythonw or ui_script
+        message = (
+            "PhotoCraft Selection & Patch Bridge is not installed correctly.\n\n"
+            f"Missing: {missing}\n\nRun install.bat in {APP_DIR}."
+        )
+        log(message)
+        show_error("PhotoCraft Selection & Patch Bridge", message)
+        return None
+
+    command = build_ui_command(pythonw, ui_script, core_pid, port)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    if sys.platform == "win32":
+        # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: the toolbar must survive
+        # the launcher exiting (attach mode and already-running core).
+        creationflags |= 0x00000008 | 0x00000200
+    log("Starting toolbar via %s: %s", label, " ".join(command))
+    try:
+        handle = open(LOG_PATH, "a", buffering=1)
+        process = subprocess.Popen(
+            command, cwd=str(APP_DIR), creationflags=creationflags,
+            stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT,
+            close_fds=True,
+        )
+        log("Toolbar started, pid=%s (detached)", process.pid)
+        return process
+    except OSError as exc:
+        log("Toolbar failed to start: %s", exc, exc_info=True)
+        show_error(
+            "PhotoCraft Selection & Patch Bridge",
+            f"PhotoCraft started, but the toolbar could not launch:\n{exc}",
+        )
+        return None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     setup_logging()
     args = list(sys.argv[1:] if argv is None else argv)
-    log("Launcher started; forwarded args: %s", args)
+    attach = "--attach" in args
+    args = [a for a in args if a != "--attach"]
+    log("Launcher started; attach=%s forwarded args=%s", attach, args)
 
     core_exe, _launcher_exe = resolve_paths()
     if not core_exe.is_file():
@@ -267,55 +352,41 @@ def main(argv: Sequence[str] | None = None) -> int:
     patch_dir = ensure_patch_dir(APP_DIR / ".tmp")
 
     running = find_running_core()
-    if running is not None:
-        log("Core already running, pid=%s", running)
+    if attach or running is not None:
+        log("Attach mode: core pid=%s", running)
         if args:
             return open_in_running_instance(args)
+        if running is None:
+            log("No running PhotoCraft core found; nothing to attach to")
+            show_error(
+                "PhotoCraft Selection & Patch Bridge",
+                "PhotoCraft is not running. Start PhotoCraft first, then run this tool.",
+            )
+            return 5
+        # Attach: toolbar only, detached. Do NOT terminate it on exit.
+        start_toolbar(running)
         return 0
 
-    pythonw = APP_DIR / ".venv" / "Scripts" / "pythonw.exe"
-    ui_script = APP_DIR / "ui.py"
-    if not pythonw.is_file() or not ui_script.is_file():
-        missing = pythonw if not pythonw.is_file() else ui_script
-        message = (
-            "PhotoCraft Selection & Patch Bridge is not installed correctly.\n\n"
-            f"Missing: {missing}\n\nRun install.bat in {APP_DIR}."
-        )
-        log(message)
-        show_error("PhotoCraft Selection & Patch Bridge", message)
-        return 3
-
+    # Fresh launch: start the core with the control server.
     command = build_core_command(core_exe, token, patch_dir, DEFAULT_PORT, args)
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
     try:
         core = subprocess.Popen(command, cwd=str(core_exe.parent), creationflags=creationflags)
     except OSError as exc:
         message = f"Could not start PhotoCraft:\n{exc}"
-        log(message)
+        log(message, exc_info=True)
         show_error("PhotoCraft Selection & Patch Bridge", message)
         return 4
 
-    ui: subprocess.Popen | None = None
     try:
         ready = wait_for_port("127.0.0.1", DEFAULT_PORT)
         log("Control port ready: %s", ready)
-        ui_command = build_ui_command(pythonw, ui_script, core.pid, DEFAULT_PORT)
-        try:
-            ui = subprocess.Popen(
-                ui_command, cwd=str(APP_DIR), creationflags=creationflags,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-        except OSError as exc:
-            log("Toolbar failed to start: %s", exc)
-            show_error(
-                "PhotoCraft Selection & Patch Bridge",
-                f"PhotoCraft started, but the toolbar could not launch:\n{exc}",
-            )
+        # Detached: survives this wrapper and the core's lifetime.
+        start_toolbar(core.pid)
         core.wait()
         log("Core exited with code %s", core.returncode)
     finally:
-        terminate(ui)
-        log("Launcher exiting")
+        log("Launcher exiting (toolbar stays detached)")
     return 0
 
 

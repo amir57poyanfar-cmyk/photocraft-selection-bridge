@@ -6,6 +6,7 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 import launcher
 
@@ -53,6 +54,72 @@ class TestLauncher(unittest.TestCase):
         core, wrapper = launcher.resolve_paths(photo_dir=Path(r"E:\PhotoCraft"))
         self.assertEqual(core.name, "photocraft_core.exe")
         self.assertEqual(wrapper.name, "photocraft.exe")
+
+    def test_resolve_python_prefers_venv_pythonw(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            scripts = base / ".venv" / "Scripts"
+            scripts.mkdir(parents=True)
+            (scripts / "pythonw.exe").touch()
+            (scripts / "python.exe").touch()
+            path, label = launcher.resolve_python(app_dir=base)
+            self.assertEqual(path, scripts / "pythonw.exe")
+            self.assertEqual(label, "venv pythonw")
+
+    def test_resolve_python_falls_back(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            scripts = base / ".venv" / "Scripts"
+            scripts.mkdir(parents=True)
+            (scripts / "python.exe").touch()
+            path, label = launcher.resolve_python(app_dir=base)
+            self.assertEqual(path, scripts / "python.exe")
+            self.assertEqual(label, "venv python")
+
+    def test_attach_mode_starts_detached_toolbar_and_does_not_terminate_it(self):
+        """Regression: the old launcher killed the toolbar on attach."""
+        fake_process = mock.MagicMock()
+        with mock.patch.object(launcher, "resolve_paths", return_value=(Path("core.exe"), Path("x.exe"))), \
+             mock.patch.object(launcher, "find_running_core", return_value=4242), \
+             mock.patch.object(launcher, "load_or_create_token", return_value="a" * 64), \
+             mock.patch.object(launcher, "ensure_patch_dir", return_value=Path(".tmp")), \
+             mock.patch.object(launcher, "start_toolbar", return_value=fake_process) as start:
+            with mock.patch.object(Path, "is_file", return_value=True):
+                result = launcher.main(["--attach"])
+        self.assertEqual(result, 0)
+        start.assert_called_once_with(4242)
+        fake_process.terminate.assert_not_called()
+        fake_process.kill.assert_not_called()
+
+    def test_fresh_launch_does_not_terminate_toolbar(self):
+        fake_core = mock.MagicMock()
+        fake_core.pid = 999
+        fake_core.returncode = 0
+        fake_toolbar = mock.MagicMock()
+        with mock.patch.object(launcher, "resolve_paths", return_value=(Path("core.exe"), Path("x.exe"))), \
+             mock.patch.object(launcher, "find_running_core", return_value=None), \
+             mock.patch.object(launcher, "load_or_create_token", return_value="a" * 64), \
+             mock.patch.object(launcher, "ensure_patch_dir", return_value=Path(".tmp")), \
+             mock.patch.object(launcher, "wait_for_port", return_value=True), \
+             mock.patch.object(launcher.subprocess, "Popen", return_value=fake_core), \
+             mock.patch.object(launcher, "start_toolbar", return_value=fake_toolbar):
+            with mock.patch.object(Path, "is_file", return_value=True):
+                result = launcher.main([])
+        self.assertEqual(result, 0)
+        fake_toolbar.terminate.assert_not_called()
+        fake_toolbar.kill.assert_not_called()
+
+    def test_start_toolbar_uses_detached_flags(self):
+        with mock.patch.object(launcher, "resolve_python", return_value=(Path("pythonw.exe"), "venv pythonw")), \
+             mock.patch.object(launcher, "show_error"), \
+             mock.patch.object(launcher.subprocess, "Popen") as popen:
+            with mock.patch.object(Path, "is_file", return_value=True):
+                launcher.start_toolbar(1234)
+        kwargs = popen.call_args.kwargs
+        self.assertIn("creationflags", kwargs)
+        self.assertTrue(kwargs["creationflags"] & 0x00000008)  # DETACHED_PROCESS
+        self.assertTrue(kwargs["creationflags"] & 0x00000200)  # CREATE_NEW_PROCESS_GROUP
+        self.assertIsNotNone(kwargs["stdout"])  # bridge.log, not DEVNULL
 
 
 if __name__ == "__main__":

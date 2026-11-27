@@ -13,6 +13,7 @@ dist/
 # Local state
 config.json
 launcher.log
+bridge.log
 .tmp/
 *.ico
 
