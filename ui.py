@@ -1,12 +1,17 @@
-"""Cyber-neon floating toolbar for PhotoCraft Selection & Patch Bridge.
+"""Clean, compact floating toolbar for PhotoCraft Selection & Patch Bridge.
 
 No window is created at import time. ``main()`` builds the Tk UI; all logic is
 delegated to :class:`patch_manager.PatchManager` so it can be tested headlessly.
 
-Win32 drag & drop is registered with ``shell32.DragAcceptFiles`` on the real
-top-level HWND. ``WM_DROPFILES`` is intercepted with a message hook and handled
-on the Tk thread; Ctrl+V uses the physical keycode 86, which is layout-
-independent (Persian keyboards report a different keysym for the same key).
+Design notes:
+
+* The root uses a chroma key (``#010101``) with ``-transparentcolor`` so the
+  rounded card has no square corner artifacts on Windows.
+* The bar is draggable from its grip and empty header space. Once the user
+  moves it, the window-tracking loop stops overriding the position; ``⌖``
+  re-centers and resumes tracking.
+* Win32 drag & drop uses ``DragAcceptFiles`` plus a 64-bit-safe WNDPROC hook;
+  Ctrl+V uses physical keycode 86 (works on Persian and English layouts).
 """
 
 from __future__ import annotations
@@ -15,10 +20,9 @@ import argparse
 import ctypes
 import logging
 import queue
+import subprocess
 import sys
-import threading
 import time
-import traceback
 import tkinter as tk
 from pathlib import Path
 from typing import Any
@@ -39,12 +43,7 @@ LOG_MAX_BYTES = 2 * 1024 * 1024  # rotate at 2 MB; a broken WndProc filled 235 M
 
 
 def setup_bridge_logging() -> None:
-    """Write every startup/import/Tk failure to bridge.log.
-
-    Under ``pythonw.exe`` there is no console and no stderr, so without this a
-    failed toolbar is completely invisible. Rotating handler keeps a runaway
-    callback from filling the disk. Called at the very top of main().
-    """
+    """Write every startup/import/Tk failure to bridge.log (no console under pythonw)."""
     try:
         from logging.handlers import RotatingFileHandler
 
@@ -64,14 +63,16 @@ def setup_bridge_logging() -> None:
 
 
 # ------------------------------------------------------------------ palette
-BG = "#0D0F17"
+CHROMA = "#010101"          # transparent key: never used for visible pixels
+BG = "#0D0F17"              # dark obsidian card
 SURFACE = "#131622"
 SURFACE_HI = "#1D2133"
-BORDER = "#262B40"
+BORDER = "#1E293B"
 TEXT = "#EAF0FF"
 MUTED = "#8A93B2"
 ACCENT = "#00F5D4"
-ACCENT_HOVER = "#7B2CBF"
+ACCENT_HOVER = "#00C7AE"
+VIOLET = "#7B2CBF"
 OK = "#00F5D4"
 WARN = "#FFB020"
 BAD = "#FF007F"
@@ -80,14 +81,14 @@ NEON_CYAN = "#00F5D4"
 NEON_VIOLET = "#7B2CBF"
 NEON_MAGENTA = "#FF007F"
 NEON_STOPS = (NEON_CYAN, NEON_VIOLET, NEON_MAGENTA)
-ANIM_MS = 16
+ANIM_MS = 40
 
 TRACK_MS = 220
 POLL_MS = 1200
-BAR_WIDTH = 760
+BAR_WIDTH = 900
+BAR_HEIGHT = 64
 PILL_WIDTH = 176
-BAR_HEIGHT = 186
-PILL_HEIGHT = 42
+PILL_HEIGHT = 40
 SCREEN_MARGIN = 24
 
 
@@ -119,13 +120,9 @@ def ease_out(t: float) -> float:
 
 
 class NeonBorder:
-    """Animates a CTkFrame's border through the neon gradient.
+    """Animates a CTkFrame's border through the neon gradient."""
 
-    Uses the frame's own ``border_color`` so no overlay intercepts clicks.
-    Every pending ``after`` job is cancelled in ``stop()`` and on ``<Destroy>``.
-    """
-
-    def __init__(self, master: Any, speed: float = 0.006) -> None:
+    def __init__(self, master: Any, speed: float = 0.008) -> None:
         self.master = master
         self.speed = speed
         self.widgets: list[Any] = []
@@ -172,7 +169,7 @@ class NeonBorder:
 
 
 class PatchBridgeToolbar(ctk.CTk):
-    """Floating, borderless toolbar anchored to the PhotoCraft window."""
+    """Floating, borderless, chroma-transparent toolbar."""
 
     def __init__(self, config: Config | None = None, core_pid: int = 0) -> None:
         super().__init__()
@@ -180,26 +177,32 @@ class PatchBridgeToolbar(ctk.CTk):
         self.core_pid = core_pid
         self.manager = PatchManager(config=self.cfg)
         self.user_expanded = False
-        self.mode = winwindow.PILL
+        self.mode = winwindow.BAR
         self._destroyed = False
         self._jobs: dict[str, str] = {}
         self._events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._preview: ImageTk.PhotoImage | None = None
         self._started_at = time.monotonic()  # watchdog grace period
+        self._user_moved = False             # drag-position lock
+        self._drag: dict[str, Any] = {}
         self._neon = NeonBorder(self)
 
         self.title("PhotoCraft Selection & Patch Bridge")
         self.overrideredirect(True)
-        # Always visible and on top from the first frame, even before the
-        # PhotoCraft window rect is detected. _position() refines placement.
+        # Chroma key removes the square corners around the rounded card.
+        self.configure(fg_color=CHROMA, bg=CHROMA)
+        try:
+            self.wm_attributes("-transparentcolor", CHROMA)
+        except Exception:  # pragma: no cover - non-Windows / older Tk
+            log.debug("transparentcolor unavailable", exc_info=True)
         self.attributes("-topmost", True)
-        self.configure(fg_color=BG)
         self.resizable(False, False)
 
         self._build_bar()
         self._build_pill()
         self._install_drop_target()
-        self._apply_mode(winwindow.PILL, animate=False)
+        self._apply_mode(winwindow.BAR, animate=False)
+        self._position()
         self.deiconify()
         self.lift()
         self.attributes("-topmost", True)
@@ -217,136 +220,179 @@ class PatchBridgeToolbar(ctk.CTk):
     # ------------------------------------------------------------------ build
     def _build_bar(self) -> None:
         self.bar = ctk.CTkFrame(
-            self, fg_color=BG, corner_radius=18, border_width=2, border_color=NEON_VIOLET
+            self, fg_color=BG, corner_radius=14, border_width=1, border_color=BORDER
         )
         self._neon.attach(self.bar)
-        self.bar.pack(fill="both", expand=True, padx=2, pady=2)
+        self.bar.pack(fill="both", expand=True, padx=1, pady=1)
 
-        header = ctk.CTkFrame(self.bar, fg_color="transparent")
-        header.pack(fill="x", padx=14, pady=(10, 4))
-        ctk.CTkLabel(
-            header, text="✂  PATCH BRIDGE", text_color=NEON_CYAN,
-            font=ctk.CTkFont(size=14, weight="bold"), anchor="w",
-        ).pack(side="left")
-        self.status = ctk.CTkLabel(
-            header, text="No selection", text_color=MUTED,
-            font=ctk.CTkFont(size=10), anchor="w",
+        # Row 1: grip, selection badge, primary actions, status.
+        top = ctk.CTkFrame(self.bar, fg_color="transparent")
+        top.pack(fill="x", padx=12, pady=(8, 2))
+
+        grip = ctk.CTkLabel(
+            top, text="⋮⋮", text_color=MUTED, font=ctk.CTkFont(size=15),
+            cursor="fleur", width=24,
         )
-        self.status.pack(side="left", padx=12, fill="x", expand=True)
-        ctk.CTkButton(
-            header, text="−", width=28, height=26, corner_radius=8,
-            fg_color="transparent", hover_color=SURFACE_HI, text_color=MUTED,
-            font=ctk.CTkFont(size=14), command=self._collapse,
-        ).pack(side="right")
+        grip.pack(side="left", padx=(0, 6))
+        self._bind_drag(grip)
 
-        body = ctk.CTkFrame(self.bar, fg_color="transparent")
-        body.pack(fill="x", padx=14, pady=(2, 6))
-
-        self.preview = ctk.CTkLabel(
-            body, text="▧", width=96, height=72, corner_radius=10,
-            fg_color=SURFACE, text_color=MUTED, font=ctk.CTkFont(size=22),
+        self.sel_badge = ctk.CTkLabel(
+            top, text="Sel: —", text_color=ACCENT,
+            font=ctk.CTkFont(size=11, weight="bold"), width=92, anchor="w",
         )
-        self.preview.pack(side="left", padx=(0, 10))
-
-        controls = ctk.CTkFrame(body, fg_color="transparent")
-        controls.pack(side="left", fill="x", expand=True)
+        self.sel_badge.pack(side="left", padx=(0, 8))
 
         self.extract_btn = ctk.CTkButton(
-            controls, text="Extract Selection", height=30, corner_radius=8,
-            fg_color=NEON_CYAN, hover_color=NEON_VIOLET, text_color="#04121A",
+            top, text="Extract", width=76, height=28, corner_radius=8,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="#04121A",
             font=ctk.CTkFont(size=11, weight="bold"), command=self._extract,
         )
-        self.extract_btn.pack(fill="x", pady=(0, 4))
+        self.extract_btn.pack(side="left", padx=(0, 6))
 
-        row = ctk.CTkFrame(controls, fg_color="transparent")
-        row.pack(fill="x")
+        self.auto_var = ctk.BooleanVar(value=bool(self.cfg.auto_copy_on_select))
+        ctk.CTkSwitch(
+            top, text="Auto", variable=self.auto_var, command=self._toggles_changed,
+            onvalue=True, offvalue=False, text_color=MUTED,
+            fg_color=SURFACE_HI, progress_color=ACCENT,
+            font=ctk.CTkFont(size=10), switch_width=30, switch_height=16,
+        ).pack(side="left", padx=(0, 8))
+
         self.format_var = ctk.StringVar(value=self.cfg.export_format)
         self.format_menu = ctk.CTkSegmentedButton(
-            row, values=list(FORMATS), variable=self.format_var, height=26,
-            fg_color=SURFACE, selected_color=NEON_VIOLET,
-            unselected_color=SURFACE_HI, text_color=MUTED, font=ctk.CTkFont(size=10),
-            command=self._format_changed,
+            top, values=list(FORMATS), variable=self.format_var, height=24,
+            fg_color=SURFACE, selected_color=VIOLET, selected_hover_color=NEON_MAGENTA,
+            unselected_color=SURFACE_HI, text_color=MUTED,
+            font=ctk.CTkFont(size=9), command=self._format_changed,
         )
-        self.format_menu.pack(side="left")
-        ctk.CTkButton(
-            row, text="Save As...", height=26, width=80, corner_radius=8,
-            fg_color=SURFACE_HI, hover_color=BORDER, text_color=TEXT,
-            font=ctk.CTkFont(size=10), command=self._save_as,
-        ).pack(side="left", padx=6)
-        ctk.CTkButton(
-            row, text="Quick Save", height=26, width=84, corner_radius=8,
-            fg_color=SURFACE_HI, hover_color=BORDER, text_color=TEXT,
-            font=ctk.CTkFont(size=10), command=self._quick_save,
-        ).pack(side="left")
+        self.format_menu.pack(side="left", padx=(0, 8))
 
-        opts = ctk.CTkFrame(self.bar, fg_color="transparent")
-        opts.pack(fill="x", padx=14, pady=(0, 4))
-        self.auto_var = ctk.BooleanVar(value=bool(self.cfg.auto_copy_on_select))
-        self.layer_var = ctk.BooleanVar(value=bool(self.cfg.create_extracted_layer))
-        self.replace_var = ctk.BooleanVar(value=bool(self.cfg.replace_extracted_layer))
-        self.aspect_var = ctk.BooleanVar(value=self.cfg.fit_mode == FIT_ASPECT)
-        for text, var, cmd in (
-            ("Auto-Copy on Select", self.auto_var, self._toggles_changed),
-            ("Extract Layer", self.layer_var, self._toggles_changed),
-            ("Replace Extracted Layer", self.replace_var, self._toggles_changed),
-            ("Keep Aspect", self.aspect_var, self._toggles_changed),
-        ):
-            ctk.CTkCheckBox(
-                opts, text=text, variable=var, command=cmd,
-                text_color=MUTED, font=ctk.CTkFont(size=9),
-                fg_color=ACCENT, hover_color=ACCENT_HOVER, border_color=BORDER,
-                checkbox_width=14, checkbox_height=14,
-            ).pack(side="left", padx=(0, 10))
+        self.folder_btn = ctk.CTkButton(
+            top, text="📁", width=30, height=28, corner_radius=8,
+            fg_color=SURFACE_HI, hover_color=BORDER, text_color=TEXT,
+            font=ctk.CTkFont(size=13), command=self._choose_folder,
+        )
+        self.folder_btn.pack(side="left", padx=(0, 8))
+        self.folder_btn.bind("<Button-3>", self._open_folder, add="+")
+
+        self.status = ctk.CTkLabel(
+            top, text="No selection", text_color=MUTED,
+            font=ctk.CTkFont(size=10), anchor="w",
+        )
+        self.status.pack(side="left", fill="x", expand=True, padx=(4, 8))
+
+        self.snap_btn = ctk.CTkButton(
+            top, text="⌖", width=26, height=26, corner_radius=8,
+            fg_color="transparent", hover_color=SURFACE_HI, text_color=MUTED,
+            font=ctk.CTkFont(size=14), command=self._snap_back,
+        )
+        self.snap_btn.pack(side="left", padx=(2, 4))
+
+        self.collapse_btn = ctk.CTkButton(
+            top, text="−", width=26, height=26, corner_radius=8,
+            fg_color="transparent", hover_color=SURFACE_HI, text_color=MUTED,
+            font=ctk.CTkFont(size=14), command=self._collapse,
+        )
+        self.collapse_btn.pack(side="right")
+        self._bind_drag(top)
+
+        # Row 2: preview, drop zone, paste, status extras.
+        bottom = ctk.CTkFrame(self.bar, fg_color="transparent")
+        bottom.pack(fill="x", padx=12, pady=(2, 8))
+
+        self.preview = ctk.CTkLabel(
+            bottom, text="▧", width=44, height=30, corner_radius=6,
+            fg_color=SURFACE, text_color=MUTED, font=ctk.CTkFont(size=16),
+        )
+        self.preview.pack(side="left", padx=(0, 8))
 
         self.drop_zone = ctk.CTkFrame(
-            self.bar, fg_color=SURFACE, corner_radius=12, border_width=1, border_color=NEON_CYAN,
-            height=46,
+            bottom, fg_color=SURFACE, corner_radius=8, border_width=1,
+            border_color=ACCENT, height=30,
         )
-        self.drop_zone.pack(fill="x", padx=14, pady=(0, 10))
+        self.drop_zone.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.drop_label = ctk.CTkLabel(
-            self.drop_zone, text="⬇  Drop image here  ·  Ctrl+V  ·  click to browse",
-            text_color=TEXT, font=ctk.CTkFont(size=11),
+            self.drop_zone, text="Drop / Paste Patch (Ctrl+V)",
+            text_color=TEXT, font=ctk.CTkFont(size=10),
         )
         self.drop_label.pack(expand=True)
         for widget in (self.drop_zone, self.drop_label):
             widget.bind("<Button-1>", lambda _e: self._browse(), add="+")
             widget.bind("<Button-3>", self._show_context_menu, add="+")
 
-        actions = ctk.CTkFrame(self.bar, fg_color="transparent")
-        actions.pack(fill="x", padx=14, pady=(0, 10))
-        ctk.CTkButton(
-            actions, text="Paste Image", height=28, corner_radius=8,
-            fg_color=NEON_VIOLET, hover_color=NEON_MAGENTA, text_color="#ffffff",
+        self.paste_btn = ctk.CTkButton(
+            bottom, text="Paste", width=64, height=28, corner_radius=8,
+            fg_color=VIOLET, hover_color=NEON_MAGENTA, text_color="#ffffff",
             font=ctk.CTkFont(size=10, weight="bold"), command=self._paste_image,
-        ).pack(side="left", padx=(0, 6))
-        ctk.CTkButton(
-            actions, text="Undo", height=28, width=64, corner_radius=8,
+        )
+        self.paste_btn.pack(side="left", padx=(0, 6))
+
+        self.undo_btn = ctk.CTkButton(
+            bottom, text="Undo", width=52, height=28, corner_radius=8,
             fg_color=SURFACE_HI, hover_color=BORDER, text_color=TEXT,
             font=ctk.CTkFont(size=10), command=self._undo,
-        ).pack(side="left", padx=(0, 6))
-        ctk.CTkButton(
-            actions, text="Re-place", height=28, width=76, corner_radius=8,
+        )
+        self.undo_btn.pack(side="left", padx=(0, 6))
+
+        self.replace_btn = ctk.CTkButton(
+            bottom, text="Re-place", width=70, height=28, corner_radius=8,
             fg_color=SURFACE_HI, hover_color=BORDER, text_color=TEXT,
             font=ctk.CTkFont(size=10), command=self._replace_again,
-        ).pack(side="left", padx=(0, 6))
-        ctk.CTkButton(
-            actions, text="Clear Slot", height=28, width=80, corner_radius=8,
+        )
+        self.replace_btn.pack(side="left", padx=(0, 6))
+
+        self.clear_btn = ctk.CTkButton(
+            bottom, text="Clear", width=54, height=28, corner_radius=8,
             fg_color="transparent", hover_color=SURFACE_HI, text_color=MUTED,
             font=ctk.CTkFont(size=10), command=self._clear_slot,
-        ).pack(side="left")
+        )
+        self.clear_btn.pack(side="left")
+
+        # Hidden compatibility vars: existing helpers reference them.
+        self.layer_var = ctk.BooleanVar(value=bool(self.cfg.create_extracted_layer))
+        self.replace_var = ctk.BooleanVar(value=bool(self.cfg.replace_extracted_layer))
+        self.aspect_var = ctk.BooleanVar(value=self.cfg.fit_mode == FIT_ASPECT)
 
     def _build_pill(self) -> None:
         self.pill = ctk.CTkFrame(
-            self, fg_color=BG, corner_radius=20, border_width=2, border_color=NEON_CYAN
+            self, fg_color=BG, corner_radius=14, border_width=1, border_color=ACCENT
         )
         self._neon.attach(self.pill)
         self.pill_btn = ctk.CTkButton(
-            self.pill, text="✂ Patch Bridge", width=PILL_WIDTH - 12, height=30,
-            corner_radius=16, fg_color="transparent", hover_color=SURFACE_HI,
-            text_color=NEON_CYAN, font=ctk.CTkFont(size=11, weight="bold"),
+            self.pill, text="✂ Patch Bridge", width=PILL_WIDTH - 12, height=PILL_HEIGHT - 8,
+            corner_radius=12, fg_color="transparent", hover_color=SURFACE_HI,
+            text_color=ACCENT, font=ctk.CTkFont(size=11, weight="bold"),
             command=self._expand,
         )
         self.pill_btn.pack(padx=4, pady=4)
+        self._bind_drag(self.pill_btn)
+
+    # --------------------------------------------------------------- dragging
+    def _bind_drag(self, widget: Any) -> None:
+        widget.bind("<ButtonPress-1>", self._on_drag_start, add="+")
+        widget.bind("<B1-Motion>", self._on_drag_move, add="+")
+        widget.bind("<ButtonRelease-1>", self._on_drag_end, add="+")
+
+    def _on_drag_start(self, event: Any) -> None:
+        try:
+            self._drag = {"x": event.x_root, "y": event.y_root,
+                          "wx": self.winfo_x(), "wy": self.winfo_y()}
+        except Exception:  # pragma: no cover
+            self._drag = {}
+
+    def _on_drag_move(self, event: Any) -> None:
+        if not self._drag:
+            return
+        x = self._drag["wx"] + (event.x_root - self._drag["x"])
+        y = self._drag["wy"] + (event.y_root - self._drag["y"])
+        self.geometry(f"+{int(x)}+{int(y)}")
+        self._user_moved = True
+
+    def _on_drag_end(self, _event: Any) -> None:
+        self._drag = {}
+
+    def _snap_back(self) -> None:
+        self._user_moved = False
+        self._position()
 
     # --------------------------------------------------------------- lifecycle
     def _schedule(self, key: str, delay: int, callback: Any) -> None:
@@ -369,12 +415,11 @@ class PatchBridgeToolbar(ctk.CTk):
             self._cancel(key)
         self._neon.stop()
         drop_zone.reject_files(self._hwnd())
-        # Restore the original WndProc before Tk destroys the HWND, otherwise
-        # Windows keeps calling a callback whose Python object is gone.
         try:
             if getattr(self, "_old_wndproc", 0) and getattr(self, "_hook_hwnd", 0):
                 ctypes.windll.user32.SetWindowLongPtrW(
-                    ctypes.c_void_p(self._hook_hwnd), -4, ctypes.c_void_p(self._old_wndproc)
+                    ctypes.c_void_p(self._hook_hwnd), drop_zone.GWL_WNDPROC,
+                    ctypes.c_void_p(self._old_wndproc),
                 )
                 self._old_wndproc = 0
         except Exception:  # pragma: no cover
@@ -396,9 +441,6 @@ class PatchBridgeToolbar(ctk.CTk):
             return 0
 
     def _install_drop_target(self) -> None:
-        # Tk may not have realised the native HWND yet. Force geometry/idle
-        # work first; otherwise DragAcceptFiles gets a zero handle and the
-        # WM_DROPFILES hook is never installed.
         try:
             self.update_idletasks()
         except Exception:  # pragma: no cover - torn down
@@ -409,15 +451,9 @@ class PatchBridgeToolbar(ctk.CTk):
             self.after(120, self._install_drop_target)
             return
         drop_zone.accept_files(hwnd)
-        # WM_DROPFILES is not a Tk virtual event. Hook the window procedure and
-        # marshal the HDROP handle onto the Tk thread via self._events.
-        # Drag & drop is a convenience: if hooking fails for any reason the
-        # toolbar must still open normally.
         try:
             user32 = drop_zone.configure_wndproc_signatures()
             self._wndproc_type = drop_zone.wndproc_type()
-            # Keep a strong reference: ctypes does not retain the callback and
-            # a garbage-collected WndProc means an instant access violation.
             self._wndproc_callback = self._wndproc_type(self._on_wndproc)
             previous = user32.SetWindowLongPtrW(
                 ctypes.c_void_p(hwnd), drop_zone.GWL_WNDPROC,
@@ -432,12 +468,7 @@ class PatchBridgeToolbar(ctk.CTk):
             log.warning("Could not hook WM_DROPFILES; continuing without it: %s", exc, exc_info=True)
 
     def _on_wndproc(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
-        """Forward every message to Tk's original WNDPROC, without ever raising.
-
-        An exception escaping a ctypes callback is swallowed by Python and
-        printed to stderr on *every* message, which both breaks painting and
-        floods bridge.log. Keep this method total.
-        """
+        """Forward every message to Tk's original WNDPROC, without ever raising."""
         try:
             if msg == drop_zone.WM_DROPFILES:
                 self._events.put(("dropfiles", int(lparam)))
@@ -446,8 +477,6 @@ class PatchBridgeToolbar(ctk.CTk):
                 self._old_wndproc, int(hwnd), int(msg), int(wparam), int(lparam)
             )
         except Exception as exc:
-            # Log once, then disable forwarding: better a harmless missing
-            # message than a crashing/flooding toolbar.
             if not getattr(self, "_wndproc_failed", False):
                 self._wndproc_failed = True
                 log.error("WndProc forwarding failed; disabling hook: %s", exc, exc_info=True)
@@ -477,7 +506,9 @@ class PatchBridgeToolbar(ctk.CTk):
             self._set_status(f"Drop failed: {exc}", BAD)
 
     def _position(self) -> None:
-        if self._destroyed:
+        if self._destroyed or self._user_moved:
+            if not self._destroyed:
+                self._schedule("position", 120, self._position)
             return
         pid = self.core_pid or winwindow.find_pid_by_name(
             ("photocraft.exe", "photocraft_core.exe")
@@ -499,7 +530,7 @@ class PatchBridgeToolbar(ctk.CTk):
         self.mode = mode
         if mode == winwindow.BAR:
             self.pill.pack_forget()
-            self.bar.pack(fill="both", expand=True, padx=2, pady=2)
+            self.bar.pack(fill="both", expand=True, padx=1, pady=1)
         else:
             self.bar.pack_forget()
             self.pill.pack(padx=4, pady=4)
@@ -517,17 +548,14 @@ class PatchBridgeToolbar(ctk.CTk):
             return
         selection = self.manager.track_selection()
         if selection is not None:
-            self._set_status(f"Selection {selection.label}  ·  [{selection.bounds}]", ACCENT)
+            self.sel_badge.configure(text=f"Sel: {selection.label}")
+            self._set_status(f"Selection [{selection.bounds}]", ACCENT)
             if self.cfg.auto_copy_on_select:
                 self._extract()
         self._schedule("track", TRACK_MS, self._track)
 
     def _photo_alive(self) -> bool:
-        """True if PhotoCraft is still running, by PID or by process name.
-
-        OpenProcess can fail (permissions, PID reuse, wrapper exit), so a
-        failed PID check never counts as proof that PhotoCraft is gone.
-        """
+        """True if PhotoCraft is running, by PID or by process name."""
         names = ("photocraft.exe", "photocraft_core.exe")
         if self.core_pid:
             try:
@@ -544,14 +572,12 @@ class PatchBridgeToolbar(ctk.CTk):
     def _check_watchdog(self) -> bool:
         """Return False once the toolbar should exit, logging the reason."""
         if not self.core_pid:
-            return True  # no watchdog requested
+            return True
         if time.monotonic() - self._started_at < 5.0:
-            return True  # startup grace period
+            return True
         if self._photo_alive():
             return True
-        log.info(
-            "Watchdog: PhotoCraft (pid=%s) is gone; closing toolbar", self.core_pid
-        )
+        log.info("Watchdog: PhotoCraft (pid=%s) is gone; closing toolbar", self.core_pid)
         return False
 
     def _poll(self) -> None:
@@ -560,25 +586,6 @@ class PatchBridgeToolbar(ctk.CTk):
         if not self._check_watchdog():
             self.stop()
             return
-        pid = self.core_pid or winwindow.find_pid_by_name(
-            ("photocraft.exe", "photocraft_core.exe")
-        )
-        hwnd = winwindow.find_main_window(pid) if pid else None
-        own_pid = 0
-        try:
-            own_pid = int(ctypes.windll.kernel32.GetCurrentProcessId())
-        except Exception:  # pragma: no cover - non-Windows
-            pass
-        mode = winwindow.decide_mode(
-            photo_running=bool(hwnd),
-            photo_minimized=winwindow.is_minimized(hwnd) if hwnd else False,
-            photo_foreground=bool(hwnd and winwindow.get_foreground_window() == hwnd),
-            our_foreground=winwindow.foreground_is_one_of((own_pid,)),
-            user_expanded=self.user_expanded,
-            has_slot=self.manager.slot is not None,
-        )
-        if mode != self.mode:
-            self._apply_mode(mode)
         self._schedule("poll", POLL_MS, self._poll)
 
     # ----------------------------------------------------------------- status
@@ -589,7 +596,7 @@ class PatchBridgeToolbar(ctk.CTk):
 
     def _show_preview(self, image: Image.Image) -> None:
         thumb = image.copy()
-        thumb.thumbnail((96, 72), Image.Resampling.LANCZOS)
+        thumb.thumbnail((44, 30), Image.Resampling.LANCZOS)
         self._preview = ImageTk.PhotoImage(thumb)
         self.preview.configure(image=self._preview, text="")
 
@@ -597,14 +604,9 @@ class PatchBridgeToolbar(ctk.CTk):
     def _extract(self) -> None:
         try:
             result = self.manager.extract_selection()
-            slot = result.slot
-            self._show_preview(slot.image)
-            bits = [f"Locked {slot.selection.label}", f"[{slot.bounds}]"]
-            if result.clipboard:
-                bits.append("clipboard ✓")
-            if result.layer_created:
-                bits.append("layer ✓")
-            self._set_status("  ·  ".join(bits), OK)
+            self._show_preview(result.slot.image)
+            self.sel_badge.configure(text=f"Sel: {result.slot.selection.label}")
+            self._set_status(result.summary, OK if result.clipboard else WARN)
         except (PatchError, PhotocraftError) as exc:
             self._set_status(f"Extract failed: {exc}", BAD)
 
@@ -616,14 +618,31 @@ class PatchBridgeToolbar(ctk.CTk):
 
     def _toggles_changed(self) -> None:
         try:
-            self.cfg.update(
-                auto_copy_on_select=bool(self.auto_var.get()),
-                create_extracted_layer=bool(self.layer_var.get()),
-                replace_extracted_layer=bool(self.replace_var.get()),
-                fit_mode=FIT_ASPECT if self.aspect_var.get() else FIT_EXACT,
-            )
+            self.cfg.update(auto_copy_on_select=bool(self.auto_var.get()))
         except Exception as exc:  # pragma: no cover - read-only config
             log.debug("Could not persist toggles: %s", exc)
+
+    def _choose_folder(self) -> None:
+        from tkinter import filedialog
+
+        chosen = filedialog.askdirectory(title="Patch save folder", initialdir=str(self.cfg.output_dir))
+        if not chosen:
+            return
+        try:
+            self.cfg.update(save_dir=chosen)
+            self._set_status(f"Folder: {chosen}", OK)
+        except Exception as exc:  # pragma: no cover - read-only config
+            self._set_status(f"Folder failed: {exc}", BAD)
+
+    def _open_folder(self, _event: Any = None) -> str | None:
+        folder = self.cfg.output_dir
+        try:
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer", str(folder)])
+            self._set_status(f"Opened {folder}", MUTED)
+        except Exception as exc:  # pragma: no cover
+            self._set_status(f"Open failed: {exc}", BAD)
+        return "break"
 
     def _save_as(self) -> None:
         if self.manager.slot is None:
@@ -678,7 +697,7 @@ class PatchBridgeToolbar(ctk.CTk):
     def _show_context_menu(self, event: Any) -> None:
         menu = tk.Menu(
             self, tearoff=0, bg=SURFACE, fg=TEXT,
-            activebackground=NEON_VIOLET, activeforeground="#ffffff", bd=1, relief="flat",
+            activebackground=VIOLET, activeforeground="#ffffff", bd=1, relief="flat",
         )
         menu.add_command(label="Paste Image", command=self._paste_image)
         menu.add_command(label="Browse Image...", command=self._browse)
@@ -702,8 +721,8 @@ class PatchBridgeToolbar(ctk.CTk):
             )
             placed = self.manager.place_replacement(image)
             final = placed.get("finalBounds")
-            where = f" at {[int(v) for v in final]}" if final else ""
-            self._set_status(f"Replaced patch{where}", OK)
+            where = f"({int(final[0])}, {int(final[1])})" if final else "origin"
+            self._set_status(f"✔ Placed patch at {where}", OK)
         except (PatchError, PhotocraftError) as exc:
             self._set_status(f"Placement failed: {exc}", BAD)
 
@@ -721,6 +740,7 @@ class PatchBridgeToolbar(ctk.CTk):
         self.manager.clear_slot()
         self.preview.configure(image="", text="▧")
         self._preview = None
+        self.sel_badge.configure(text="Sel: —")
         self._set_status("Slot cleared", MUTED)
 
 
@@ -744,8 +764,6 @@ def main(argv: list[str] | None = None) -> int:
         log.info("Toolbar mainloop exited")
         return 0
     except BaseException as exc:
-        # Under pythonw there is no console: log the full traceback instead of
-        # dying silently. Re-raise so the process exit code still signals failure.
         log.error("Toolbar startup failed: %s", exc, exc_info=True)
         raise
 

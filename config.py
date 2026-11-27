@@ -40,15 +40,13 @@ def is_valid_token(token: str) -> bool:
 
 
 def default_save_dir() -> Path:
-    """Desktop when it exists, otherwise Downloads, otherwise the home folder."""
-    home = Path.home()
-    desktop = home / "Desktop"
-    if desktop.is_dir():
-        return desktop
-    downloads = home / "Downloads"
-    if downloads.is_dir():
-        return downloads
-    return home
+    """Default patch folder: ~/Pictures/PhotoCraft_Patches (created on use)."""
+    path = Path.home() / "Pictures" / "PhotoCraft_Patches"
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError:  # pragma: no cover - read-only home
+        pass
+    return path
 
 
 def _coerce_bool(value: Any, fallback: bool) -> bool:
@@ -87,6 +85,7 @@ class Config:
 
     #: Export / slot behaviour.
     save_dir: str = ""
+    auto_save_on_extract: bool = True
     export_format: str = "PNG"
     auto_copy_on_select: bool = False
     create_extracted_layer: bool = True
@@ -130,6 +129,9 @@ class Config:
             photocraft_port=_coerce_port(pick("photocraft_port", "PHOTOCRAFT_PORT", DEFAULT_PORT)),
             control_token=token,
             save_dir=str(pick("save_dir", "PATCH_SAVE_DIR", "") or ""),
+            auto_save_on_extract=_coerce_bool(
+                pick("auto_save_on_extract", "PATCH_AUTO_SAVE", True), True
+            ),
             export_format=_coerce_format(pick("export_format", "PATCH_FORMAT", "PNG")),
             auto_copy_on_select=_coerce_bool(
                 pick("auto_copy_on_select", "PATCH_AUTO_COPY", False), False
@@ -161,6 +163,7 @@ class Config:
             "photocraft_port": self.photocraft_port,
             "control_token": self.control_token,
             "save_dir": self.save_dir,
+            "auto_save_on_extract": self.auto_save_on_extract,
             "export_format": self.export_format,
             "auto_copy_on_select": self.auto_copy_on_select,
             "create_extracted_layer": self.create_extracted_layer,
@@ -189,7 +192,10 @@ class Config:
                 changes["export_format"] = _coerce_format(changes["export_format"])
             if "fit_mode" in changes:
                 changes["fit_mode"] = _coerce_fit(changes["fit_mode"])
-            for key in ("auto_copy_on_select", "create_extracted_layer", "replace_extracted_layer", "always_on_top"):
+            for key in (
+                "auto_copy_on_select", "create_extracted_layer",
+                "replace_extracted_layer", "always_on_top", "auto_save_on_extract",
+            ):
                 if key in changes:
                     changes[key] = _coerce_bool(changes[key], getattr(self, key))
             for key, value in changes.items():
@@ -207,7 +213,13 @@ class Config:
 
     @property
     def output_dir(self) -> Path:
-        return Path(self.save_dir).expanduser() if self.save_dir else default_save_dir()
+        """The active patch folder, created on demand."""
+        path = Path(self.save_dir).expanduser() if self.save_dir else default_save_dir()
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError:  # pragma: no cover - read-only location
+            pass
+        return path
 
     def work_dir(self) -> Path:
         path = Path(self.temp_dir).expanduser()

@@ -5,15 +5,19 @@ which move pixels through the Windows clipboard. This module owns that boundary.
 
 Details that matter:
 
-* PhotoCraft publishes images under the registered ``PNG`` format as well as
-  ``CF_DIB``. PNG is lossless and avoids hand-building a DIB header.
-* ``CF_DIB`` has no ``BITMAPFILEHEADER``. Prepend only the 14-byte file header;
-  keep the DIB's own header untouched.
-* The clipboard is opened and closed inside one function, with ``CloseClipboard``
-  in ``finally`` so a failure cannot lock the clipboard for the session.
+* ``OpenClipboard()`` frequently fails for a few milliseconds right after
+  ``edit.copyMerged`` because PhotoCraft or Clipboard History holds the lock.
+  We retry 15 times at 25 ms instead of dropping the image on the floor.
+* We publish BOTH formats: ``CF_DIB`` with a real 40-byte ``BITMAPINFOHEADER``
+  and bottom-up BGR rows (accepted by Windows, Photoshop, PhotoCraft, etc.),
+  and a registered ``PNG`` format for browsers and AI web interfaces.
+* The Win32 path uses ``GlobalAlloc(GMEM_MOVEABLE)`` / ``GlobalLock`` /
+  ``GlobalUnlock`` so the clipboard owns its own copy of the bytes.
+* After writing we read back and verify an image is present, and return a
+  clear status object instead of silently succeeding.
 
-The transport is a swappable backend so headless tests (and the mock server) can
-run the whole bridge without touching the user's real clipboard.
+The transport is a swappable backend so headless tests (and the mock server)
+can run the whole bridge without touching the user's real clipboard.
 """
 
 from __future__ import annotations
@@ -21,12 +25,14 @@ from __future__ import annotations
 import io
 import struct
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from PIL import Image
 
 __all__ = [
     "ClipboardError",
+    "ClipboardStatus",
     "MemoryBackend",
     "Win32Backend",
     "clear_clipboard",
@@ -35,15 +41,44 @@ __all__ = [
     "image_to_dib",
     "read_image",
     "set_backend",
+    "verify_image",
     "write_image",
 ]
 
 CF_DIB = 8
 PNG_FORMAT = "PNG"
+OPEN_RETRIES = 15
+OPEN_DELAY = 0.025
+GMEM_MOVEABLE = 0x0002
 
 
 class ClipboardError(RuntimeError):
     """The clipboard could not be opened, read or written."""
+
+
+@dataclass(frozen=True)
+class ClipboardStatus:
+    """Result of a clipboard write, with honest per-format feedback."""
+
+    ok: bool
+    dib: bool = False
+    png: bool = False
+    verified: bool = False
+    retries: int = 0
+    detail: str = ""
+
+    @property
+    def message(self) -> str:
+        if not self.ok:
+            return f"Clipboard failed: {self.detail}"
+        parts = []
+        if self.dib:
+            parts.append("DIB")
+        if self.png:
+            parts.append("PNG")
+        if self.verified:
+            parts.append("verified")
+        return "Clipboard: " + "+".join(parts) if parts else "Clipboard written"
 
 
 # --------------------------------------------------------------- conversions
@@ -55,16 +90,34 @@ def dib_to_image(data: bytes) -> Image.Image | None:
     if header_size < 40 or header_size > len(data):
         return None
     file_header = struct.pack("<2sIHHI", b"BM", 14 + len(data), 0, 0, 14 + header_size)
-    image = Image.open(io.BytesIO(file_header + data))
-    image.load()
+    try:
+        image = Image.open(io.BytesIO(file_header + data))
+        image.load()
+    except Exception:
+        return None
     return image
 
 
 def image_to_dib(image: Image.Image) -> bytes:
-    """Encode ``image`` as raw ``CF_DIB`` bytes (no BITMAPFILEHEADER)."""
+    """Encode as raw CF_DIB: 40-byte BITMAPINFOHEADER + bottom-up BGR pixels.
+
+    No BITMAPFILEHEADER. PIL writes BMP with a 14-byte file header followed by
+    the DIB, so stripping the first 14 bytes yields exactly what CF_DIB wants.
+    """
+    rgb = image.convert("RGB")
     buffer = io.BytesIO()
-    image.convert("RGB").save(buffer, "BMP")
-    return buffer.getvalue()[14:]
+    rgb.save(buffer, "BMP")
+    raw = buffer.getvalue()
+    header_size = struct.unpack("<I", raw[14:18])[0]
+    if header_size < 40:
+        raise ClipboardError("PIL produced an unexpected BMP header")
+    return raw[14:]
+
+
+def image_to_png(image: Image.Image) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG")
+    return buffer.getvalue()
 
 
 # ------------------------------------------------------------------ backends
@@ -85,27 +138,32 @@ class Win32Backend:
             ) from exc
         return win32clipboard
 
-    def _open(self, retries: int = 6, delay: float = 0.05):
+    def _open(self, retries: int = OPEN_RETRIES, delay: float = OPEN_DELAY):
+        """Open the clipboard with retries; return (module, attempts)."""
         win32clipboard = self._clip()
         last: Exception | None = None
-        for _ in range(max(1, retries)):
+        for attempt in range(1, max(1, retries) + 1):
             try:
                 win32clipboard.OpenClipboard()
-                return win32clipboard
+                return win32clipboard, attempt
             except Exception as exc:
                 last = exc
-                time.sleep(delay)
-        raise ClipboardError(f"Could not open the clipboard: {last}")
+                if attempt < retries:
+                    time.sleep(delay)
+        raise ClipboardError(
+            f"Could not open the clipboard after {retries} attempts: {last}"
+        )
 
     def read(self) -> Image.Image | None:
-        win32clipboard = self._open()
+        win32clipboard, _ = self._open()
         try:
             png_id = win32clipboard.RegisterClipboardFormat(PNG_FORMAT)
             if win32clipboard.IsClipboardFormatAvailable(png_id):
                 data = win32clipboard.GetClipboardData(png_id)
-                image = Image.open(io.BytesIO(data))
-                image.load()
-                return image
+                if isinstance(data, bytes):
+                    image = Image.open(io.BytesIO(data))
+                    image.load()
+                    return image
             if win32clipboard.IsClipboardFormatAvailable(CF_DIB):
                 return dib_to_image(win32clipboard.GetClipboardData(CF_DIB))
             return None
@@ -119,22 +177,44 @@ class Win32Backend:
             except Exception:  # pragma: no cover - already closed
                 pass
 
-    def write(self, image: Image.Image) -> None:
-        png_buffer = io.BytesIO()
-        image.save(png_buffer, "PNG")
-        png_bytes = png_buffer.getvalue()
+    def write(self, image: Image.Image) -> ClipboardStatus:
+        """Publish CF_DIB + PNG with retries, then verify the result."""
+        png_bytes = image_to_png(image)
         dib_bytes = image_to_dib(image)
 
-        win32clipboard = self._open()
+        win32clipboard, attempts = self._open()
         try:
             win32clipboard.EmptyClipboard()
-            win32clipboard.SetClipboardData(CF_DIB, dib_bytes)
+
+            # CF_DIB via GlobalAlloc(GMEM_MOVEABLE) so Windows owns the buffer.
             try:
-                png_id = win32clipboard.RegisterClipboardFormat(PNG_FORMAT)
-                win32clipboard.SetClipboardData(png_id, png_bytes)
+                import win32con  # type: ignore[import-not-found]
+
+                flags = getattr(win32con, "GMEM_MOVEABLE", GMEM_MOVEABLE)
             except Exception:
-                # CF_DIB alone is enough for most pastes; PNG preserves alpha.
-                pass
+                flags = GMEM_MOVEABLE
+            handle = win32clipboard.GlobalAlloc(flags, len(dib_bytes))
+            if not handle:
+                raise ClipboardError("GlobalAlloc failed for CF_DIB")
+            try:
+                target = win32clipboard.GlobalLock(handle)
+                if not target:
+                    raise ClipboardError("GlobalLock failed for CF_DIB")
+                try:
+                    win32clipboard.memmove(target, dib_bytes)
+                finally:
+                    win32clipboard.GlobalUnlock(handle)
+                win32clipboard.SetClipboardData(CF_DIB, handle)
+                handle = None  # clipboard owns it now
+            finally:
+                if handle:
+                    try:
+                        win32clipboard.GlobalFree(handle)
+                    except Exception:
+                        pass
+
+            png_id = win32clipboard.RegisterClipboardFormat(PNG_FORMAT)
+            win32clipboard.SetClipboardData(png_id, png_bytes)
         except ClipboardError:
             raise
         except Exception as exc:
@@ -145,8 +225,13 @@ class Win32Backend:
             except Exception:  # pragma: no cover - already closed
                 pass
 
+        verified = self.read() is not None
+        return ClipboardStatus(
+            ok=True, dib=True, png=True, verified=verified, retries=attempts
+        )
+
     def clear(self) -> None:
-        win32clipboard = self._open()
+        win32clipboard, _ = self._open()
         try:
             win32clipboard.EmptyClipboard()
         except Exception as exc:
@@ -164,13 +249,18 @@ class MemoryBackend:
     def __init__(self) -> None:
         self.image: Image.Image | None = None
         self.writes = 0
+        self.last_status: ClipboardStatus | None = None
 
     def read(self) -> Image.Image | None:
         return self.image.copy() if self.image is not None else None
 
-    def write(self, image: Image.Image) -> None:
+    def write(self, image: Image.Image) -> ClipboardStatus:
         self.image = image.copy()
         self.writes += 1
+        self.last_status = ClipboardStatus(
+            ok=True, dib=True, png=True, verified=True, retries=1
+        )
+        return self.last_status
 
     def clear(self) -> None:
         self.image = None
@@ -200,11 +290,21 @@ def read_image() -> Image.Image | None:
     return get_backend().read()
 
 
-def write_image(image: Image.Image) -> None:
-    """Put ``image`` on the clipboard as both CF_DIB and registered PNG."""
+def verify_image() -> bool:
+    """True when the clipboard currently holds a decodable image."""
+    return read_image() is not None
+
+
+def write_image(image: Image.Image) -> ClipboardStatus:
+    """Put ``image`` on the clipboard as CF_DIB + PNG and verify it."""
     if image is None:
         raise ClipboardError("No image to write.")
-    get_backend().write(image)
+    result = get_backend().write(image)
+    if isinstance(result, ClipboardStatus):
+        return result
+    # Backwards compatibility with simple/custom backends.
+    ok = verify_image()
+    return ClipboardStatus(ok=ok, dib=ok, png=ok, verified=ok, retries=1)
 
 
 def clear_clipboard() -> None:

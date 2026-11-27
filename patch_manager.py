@@ -21,6 +21,7 @@ from __future__ import annotations
 import io
 import logging
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -81,6 +82,23 @@ class ExtractResult:
     clipboard: bool = True
     layer_created: bool = False
     changed: bool = True
+    saved_path: Path | None = None
+    clipboard_detail: str = ""
+
+    @property
+    def summary(self) -> str:
+        """One crisp line for the toolbar status bar."""
+        w, h = self.slot.selection.width, self.slot.selection.height
+        bits: list[str] = []
+        if self.clipboard:
+            bits.append(f"Copied {w}x{h} to clipboard")
+        else:
+            bits.append(f"Locked {w}x{h} (clipboard failed)")
+        if self.saved_path is not None:
+            bits.append(f"Saved {self.saved_path.name}")
+        if self.layer_created:
+            bits.append("layer")
+        return "  ·  ".join(bits)
 
 
 class PatchManager:
@@ -120,6 +138,7 @@ class PatchManager:
         *,
         copy_clipboard: bool = True,
         create_layer: bool | None = None,
+        auto_save: bool | None = None,
     ) -> ExtractResult:
         """Capture the active selection and pin it as the replacement target."""
         with self._lock:
@@ -136,13 +155,16 @@ class PatchManager:
                 )
 
             clipboard_ok = False
+            clipboard_detail = ""
             if copy_clipboard:
                 try:
                     import clipboard_image
 
-                    clipboard_image.write_image(image)
-                    clipboard_ok = True
+                    status = clipboard_image.write_image(image)
+                    clipboard_ok = bool(getattr(status, "ok", True))
+                    clipboard_detail = getattr(status, "message", "")
                 except Exception as exc:  # clipboard failure must not lose the slot
+                    clipboard_detail = str(exc)
                     log.warning("Clipboard copy failed: %s", exc)
 
             slot = PatchSlot(selection=selection, image=image)
@@ -166,8 +188,22 @@ class PatchManager:
 
             self.slot = slot
             self._last_selection = selection
+
+            saved_path: Path | None = None
+            if auto_save is None:
+                auto_save = bool(getattr(self.config, "auto_save_on_extract", True))
+            if auto_save:
+                try:
+                    saved_path = self.save_patch(
+                        image, selection, fmt=self.config.export_format,
+                        filename=self.timestamped_filename(selection, self.config.export_format),
+                    )
+                except (PatchError, OSError) as exc:
+                    log.warning("Auto-save failed: %s", exc)
+
             return ExtractResult(
-                slot=slot, clipboard=clipboard_ok, layer_created=layer_created
+                slot=slot, clipboard=clipboard_ok, layer_created=layer_created,
+                saved_path=saved_path, clipboard_detail=clipboard_detail,
             )
 
     # ------------------------------------------------------------------ export
@@ -183,6 +219,15 @@ class PatchManager:
     @staticmethod
     def filename_for(selection: Selection, fmt: str) -> str:
         return f"{selection.filename}.{FORMAT_EXTENSIONS[fmt].lower()}"
+
+    @staticmethod
+    def timestamped_filename(selection: Selection, fmt: str) -> str:
+        """``patch_{timestamp}_{w}x{h}.{fmt}`` for automatic saves."""
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        return (
+            f"patch_{stamp}_{selection.width}x{selection.height}."
+            f"{FORMAT_EXTENSIONS[PatchManager.normalize_format(fmt)].lower()}"
+        )
 
     def encode(self, image: Image.Image, fmt: str) -> bytes:
         """Encode an image in memory; used by both save paths and tests."""
