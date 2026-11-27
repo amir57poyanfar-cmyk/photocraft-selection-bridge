@@ -10,6 +10,11 @@ build/
 dist/
 *.spec
 
+# Generated patch exports
+patch_*.png
+patch_*.jpg
+patch_*.webp
+
 # Local state
 config.json
 launcher.log

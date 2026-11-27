@@ -62,6 +62,7 @@ def make_config(root: str) -> Config:
     return Config(
         control_token="a" * 64,
         save_dir=root,
+        auto_save_on_extract=False,  # autosave is covered in test_features.py
         temp_dir=str(Path(root) / "tmp"),
         config_path=str(Path(root) / "config.json"),
     )
